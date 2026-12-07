@@ -3,7 +3,7 @@ module github.com/teemow/midi-transport
 go 1.26.3
 
 require (
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/teemow/midi-device v0.4.0
 	gitlab.com/gomidi/midi/v2 v2.3.24
