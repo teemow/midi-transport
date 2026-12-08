@@ -10,7 +10,10 @@
 // reach loopback) and both reuse the iPad app's ServerClient/webSocketURL.
 //
 // The brain is the WebSocket *client* (it dials the server, like the tap), so
-// the server holds at most one live connection and writes command frames to it.
+// a Hub holds at most one live connection and writes command frames to it.
+// A server that reaches several devices (one brain each) keeps a Hub per device
+// in Hubs and mounts it with RegisterHubs, telling each request's device
+// itself; a single-device server keeps one Hub and mounts it with Register.
 // Nothing is written to disk; the channel is volatile rig control.
 package midicontrol
 
@@ -52,10 +55,11 @@ type Command struct {
 	Action string `json:"action,omitempty"`
 }
 
-// Hub tracks the single connected ProbeMidiBrain and serializes command frames
-// to it. A second connection simply replaces the first (one brain per rig). All
-// state access is mutex-guarded; the WebSocket read loop registers/unregisters
-// the connection, MCP tool calls push commands, on different goroutines.
+// Hub tracks the single connected ProbeMidiBrain of one device and serializes
+// command frames to it. A second connection replaces the first (one brain per
+// device) and closes it. All state access is mutex-guarded; the WebSocket read
+// loop registers/unregisters the connection and MCP tool calls push commands,
+// on different goroutines.
 type Hub struct {
 	mu          sync.Mutex
 	conn        *websocket.Conn
@@ -70,26 +74,41 @@ func NewHub() *Hub {
 	return &Hub{}
 }
 
+// CloseReasonReplaced is the reason of the normal close a Hub sends to a brain
+// connection a newer one replaced. A brain that reads it knows another brain
+// took the channel over, and need not dial straight back in.
+const CloseReasonReplaced = "replaced by a newer connection"
+
 // Connect registers the live brain connection from remote, replacing any
-// previous one (which is closed by its own read loop on the way out).
+// previous one. The replaced connection is closed with a normal close
+// (CloseReasonReplaced), so its brain learns it lost the channel instead of
+// idling on a socket nobody writes to. The close handshake runs in the
+// background: a peer that is already gone cannot hold up the new connection.
 func (h *Hub) Connect(remote string, conn *websocket.Conn) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	old := h.conn
 	h.conn = conn
 	h.remote = remote
 	h.connectedAt = time.Now()
+	h.mu.Unlock()
+	if old != nil && old != conn {
+		go func() { _ = old.Close(websocket.StatusNormalClosure, CloseReasonReplaced) }()
+	}
 }
 
-// Disconnect clears the live connection if it is still the one passed in. The
-// guard avoids a late read loop tearing down a newer connection that replaced
-// it.
-func (h *Hub) Disconnect(conn *websocket.Conn) {
+// Disconnect clears the live connection if it is still the one passed in, and
+// reports whether it did. A connection a newer one replaced reports false, so
+// its late read loop neither tears down the newer connection nor announces that
+// no brain is connected.
+func (h *Hub) Disconnect(conn *websocket.Conn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.conn == conn {
-		h.conn = nil
-		h.remote = ""
+	if conn == nil || h.conn != conn {
+		return false
 	}
+	h.conn = nil
+	h.remote = ""
+	return true
 }
 
 // Connected reports whether a brain is currently connected.
