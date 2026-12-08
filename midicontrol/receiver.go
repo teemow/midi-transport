@@ -36,7 +36,10 @@ type sessionSwitchFrame struct {
 // goroutine).
 type Callbacks struct {
 	// OnConnect / OnDisconnect notify that the brain (the agent's "hands")
-	// came or went, so the server can tell connected MCP clients.
+	// came or went, so the server can tell connected MCP clients. OnConnect
+	// fires for every connection, one that replaces an older brain included;
+	// OnDisconnect fires only when the hub is left without a brain, never for
+	// a connection a newer one replaced.
 	OnConnect    func(remote string)
 	OnDisconnect func(remote string)
 	// OnSessionSwitch receives the program of each inbound sessionSwitch
@@ -56,12 +59,12 @@ func Register(mux *http.ServeMux, hub *Hub, cb Callbacks) {
 
 // handleControl upgrades to a WebSocket, registers the connection with the hub
 // (so MCP tools can push command frames to it), and then blocks reading until
-// the brain disconnects or the server shuts down. The brain is mostly a command
-// sink: inbound TEXT/BINARY frames are drained (the read is what keeps the
-// connection alive and detects loss), with one exception — sessionSwitch frames
-// are decoded and dispatched to cb.OnSessionSwitch so a brain-side session
-// switch keeps the server in sync. Unknown frame types stay ignored (reserved
-// for future acks).
+// the brain disconnects, a newer brain replaces it, or the server shuts down.
+// The brain is mostly a command sink: inbound TEXT/BINARY frames are drained
+// (the read is what keeps the connection alive and detects loss), with one
+// exception — sessionSwitch frames are decoded and dispatched to
+// cb.OnSessionSwitch so a brain-side session switch keeps the server in sync.
+// Unknown frame types stay ignored (reserved for future acks).
 func handleControl(hub *Hub, cb Callbacks) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Clear the shared lanhttp absolute deadlines before upgrading, exactly
@@ -89,23 +92,30 @@ func handleControl(hub *Hub, cb Callbacks) http.HandlerFunc {
 		if cb.OnConnect != nil {
 			cb.OnConnect(remote)
 		}
+		var readErr error
 		defer func() {
-			hub.Disconnect(c)
+			current := hub.Disconnect(c)
+			_ = c.CloseNow()
+			// A connection a newer brain replaced was closed by Connect: its
+			// read error is expected, and the hub still has a brain.
+			if !current {
+				log.Printf("midi-control from %s: %s", remote, CloseReasonReplaced)
+				return
+			}
+			if readErr != nil && !errors.Is(readErr, context.Canceled) &&
+				websocket.CloseStatus(readErr) == -1 {
+				log.Printf("midi-control receiver: read from %s: %v", remote, readErr)
+			}
 			log.Printf("midi-control disconnected from %s", remote)
 			if cb.OnDisconnect != nil {
 				cb.OnDisconnect(remote)
 			}
-			_ = c.CloseNow()
 		}()
 
 		ctx := r.Context()
 		for {
-			_, data, err := c.Read(ctx)
-			if err != nil {
-				if !errors.Is(err, context.Canceled) &&
-					websocket.CloseStatus(err) == -1 {
-					log.Printf("midi-control receiver: read from %s: %v", remote, err)
-				}
+			var data []byte
+			if _, data, readErr = c.Read(ctx); readErr != nil {
 				return
 			}
 			// sessionSwitch is the one decoded inbound frame; anything else is
