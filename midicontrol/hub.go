@@ -10,7 +10,10 @@
 // reach loopback) and both reuse the iPad app's ServerClient/webSocketURL.
 //
 // The brain is the WebSocket *client* (it dials the server, like the tap), so
-// the server holds at most one live connection and writes command frames to it.
+// a Hub holds at most one live connection and writes command frames to it.
+// A server that reaches several devices (one brain each) keeps a Hub per device
+// in Hubs and mounts it with RegisterHubs, telling each request's device
+// itself; a single-device server keeps one Hub and mounts it with Register.
 // Nothing is written to disk; the channel is volatile rig control.
 package midicontrol
 
@@ -52,11 +55,11 @@ type Command struct {
 	Action string `json:"action,omitempty"`
 }
 
-// Hub tracks the single connected ProbeMidiBrain and serializes command frames
-// to it. A second connection replaces the first (one brain per rig) and closes
-// it. All state access is mutex-guarded; the WebSocket read
-// loop registers/unregisters the connection, MCP tool calls push commands, on
-// different goroutines.
+// Hub tracks the single connected ProbeMidiBrain of one device and serializes
+// command frames to it. A second connection replaces the first (one brain per
+// device) and closes it. All state access is mutex-guarded; the WebSocket read
+// loop registers/unregisters the connection and MCP tool calls push commands,
+// on different goroutines.
 type Hub struct {
 	mu          sync.Mutex
 	conn        *websocket.Conn
