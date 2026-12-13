@@ -1,7 +1,8 @@
 // Package midicontrol is the off-MCP LAN listener that terminates the
 // ProbeMidiBrain control channel (github.com/teemow/stagebox) and lets an
-// agent push MIDI into the rig — notes, CC, program change and transport — by
-// having the brain AUv3 emit them on its host MIDI-out at render time.
+// agent push MIDI into the rig — notes, CC, program change, pitch bend,
+// channel pressure and transport — by having the brain AUv3 emit them on its
+// host MIDI-out at render time.
 //
 // It is the symmetric counterpart of internal/audiotap: where the audio tap is
 // the agent's "ears" (an inbound stream the server receives), the MIDI control
@@ -30,8 +31,10 @@ import (
 // brain decodes it off its networking thread, enqueues it on a lock-free ring,
 // and emits the corresponding MIDI 1.0 bytes from its realtime render block.
 //
-// Type is one of: "noteOn", "noteOff", "cc", "pc", "transport". Channel is
-// 1-16 (ignored for transport). The remaining fields are interpreted per Type.
+// Type is one of: "noteOn", "noteOff", "cc", "pc", "pitchBend",
+// "channelPressure", "transport". Channel is 1-16 (ignored for transport).
+// The remaining fields are interpreted per Type. A brain that does not know a
+// type drops the frame, so a newer type reaches an older brain harmlessly.
 type Command struct {
 	Type string `json:"type"`
 
@@ -44,7 +47,9 @@ type Command struct {
 	Velocity int `json:"velocity"`
 
 	// cc. Not omitempty: controller 0 (Bank Select MSB) and value 0 (knob to
-	// minimum) are common and meaningful.
+	// minimum) are common and meaningful. Value is also a pitchBend's 14-bit
+	// value (0..PitchBendMax, PitchBendCentre at rest) and a channelPressure's
+	// value (0..127).
 	Controller int `json:"controller"`
 	Value      int `json:"value"`
 
