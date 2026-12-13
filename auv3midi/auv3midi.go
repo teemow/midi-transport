@@ -164,8 +164,8 @@ func (t *Transport) Disconnect(ctx context.Context, endpointID string) error { r
 // endpoint that names no device, or a device with no hub (ErrUnknownDevice),
 // is an error; a known device whose brain is not connected reports
 // midicontrol.ErrNoBrain. Non-MIDI events and MIDI the brain protocol cannot
-// carry (SysEx, pitch bend, channel pressure) are skipped silently; device
-// types that need those should speak a hardware transport instead.
+// carry (SysEx, polyphonic aftertouch) are skipped silently; device types
+// that need those should speak a hardware transport instead.
 func (t *Transport) Send(ctx context.Context, endpointID string, ev transport.Event) error {
 	device, hub, err := t.hub(endpointID)
 	if err != nil {

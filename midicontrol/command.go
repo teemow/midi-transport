@@ -84,10 +84,27 @@ type SurfaceValue struct {
 	Value int    `json:"value"`
 }
 
+// The command types beyond notes, controllers, programs and transport.
+const (
+	// TypePitchBend bends Channel to Value: 0 full down, PitchBendCentre at
+	// rest, PitchBendMax full up.
+	TypePitchBend = "pitchBend"
+	// TypeChannelPressure is channel pressure (aftertouch) on Channel at
+	// Value, 0..127.
+	TypeChannelPressure = "channelPressure"
+)
+
+// PitchBendCentre is a pitch bend at rest, and PitchBendMax its highest
+// value.
+const (
+	PitchBendCentre = 8192
+	PitchBendMax    = 16383
+)
+
 // CommandFromMIDI decodes a raw MIDI 1.0 channel/realtime message into the
 // brain command frame the LAN channel speaks. ok is false for messages the
-// brain protocol does not model (pitch bend, channel pressure, SysEx, clock),
-// so callers skip them — the brain cannot re-emit them inside AUM.
+// brain protocol does not model (polyphonic aftertouch, SysEx, clock), so
+// callers skip them — the brain cannot re-emit them inside AUM.
 //
 // It lives with Command (its target type) so both the auv3midi transport (the
 // real send path) and any other caller share one decode.
@@ -133,6 +150,13 @@ func CommandFromMIDI(data []byte) (Command, bool) {
 		return Command{Type: "cc", Channel: ch, Controller: d1(), Value: d2()}, true
 	case 0xC0: // program change
 		return Command{Type: "pc", Channel: ch, Program: d1()}, true
+	case 0xD0: // channel pressure
+		return Command{Type: TypeChannelPressure, Channel: ch, Value: d1()}, true
+	case 0xE0: // pitch bend: the least significant seven bits first
+		if len(data) < 3 {
+			return Command{}, false
+		}
+		return Command{Type: TypePitchBend, Channel: ch, Value: d1() | d2()<<7}, true
 	default:
 		return Command{}, false
 	}

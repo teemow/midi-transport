@@ -43,12 +43,20 @@ func TestSendSkipsUnsendable(t *testing.T) {
 	tr := New(midicontrol.NewHub())
 	cases := []transport.Event{
 		{Kind: transport.OSCEvent, OSCAddr: "/foo"},
-		{Kind: transport.MIDIEvent, Data: []byte{0xE0, 0, 64}}, // pitch bend
-		{Kind: transport.MIDIEvent, Data: nil},                 // empty
+		{Kind: transport.MIDIEvent, Data: []byte{0xA0, 60, 64}},                       // poly aftertouch
+		{Kind: transport.MIDIEvent, Data: []byte{0xF0, 0x7F, 0x7F, 0x06, 0x02, 0xF7}}, // SysEx
+		{Kind: transport.MIDIEvent, Data: nil},                                        // empty
 	}
 	for _, ev := range cases {
 		if err := tr.Send(context.Background(), "brain", ev); err != nil {
 			t.Fatalf("Send(%v) = %v, want nil (skipped)", ev, err)
+		}
+	}
+	// Pitch bend and channel pressure are the brain's to send: with none
+	// connected they report it rather than vanish.
+	for _, data := range [][]byte{{0xE0, 0, 64}, {0xD0, 64}} {
+		if err := tr.Send(context.Background(), "brain", transport.Event{Kind: transport.MIDIEvent, Data: data}); err != midicontrol.ErrNoBrain {
+			t.Fatalf("Send(% X) with no brain = %v, want ErrNoBrain", data, err)
 		}
 	}
 }

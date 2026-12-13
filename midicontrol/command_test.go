@@ -25,8 +25,12 @@ func TestCommandFromMIDI(t *testing.T) {
 		{"transport start", []byte{0xFA}, true, "transport", 0, 0, 0},
 		{"transport continue", []byte{0xFB}, true, "transport", 0, 0, 0},
 		{"transport stop", []byte{0xFC}, true, "transport", 0, 0, 0},
-		{"pitch bend unsupported", []byte{0xE0, 0, 64}, false, "", 0, 0, 0},
-		{"channel pressure unsupported", []byte{0xD0, 64}, false, "", 0, 0, 0},
+		{"pitch bend centre", []byte{0xE0, 0, 64}, true, TypePitchBend, 1, 0, PitchBendCentre},
+		{"pitch bend full up ch2", []byte{0xE1, 0x7F, 0x7F}, true, TypePitchBend, 2, 0, PitchBendMax},
+		{"pitch bend full down", []byte{0xE0, 0, 0}, true, TypePitchBend, 1, 0, 0},
+		{"pitch bend truncated", []byte{0xE0, 0}, false, "", 0, 0, 0},
+		{"channel pressure ch4", []byte{0xD3, 100}, true, TypeChannelPressure, 4, 0, 100},
+		{"poly aftertouch unsupported", []byte{0xA0, 60, 64}, false, "", 0, 0, 0},
 		{"sysex unsupported", []byte{0xF0, 0x7F, 0x7F, 0x06, 0x02, 0xF7}, false, "", 0, 0, 0},
 		{"empty", nil, false, "", 0, 0, 0},
 	}
@@ -56,6 +60,10 @@ func TestCommandFromMIDI(t *testing.T) {
 			case "pc":
 				if cmd.Program != c.wantD1 {
 					t.Fatalf("pc program = %d, want %d", cmd.Program, c.wantD1)
+				}
+			case TypePitchBend, TypeChannelPressure:
+				if cmd.Value != c.wantD2 {
+					t.Fatalf("%s value = %d, want %d", cmd.Type, cmd.Value, c.wantD2)
 				}
 			case "noteOn", "noteOff":
 				if cmd.Note != c.wantD1 || cmd.Velocity != c.wantD2 {
