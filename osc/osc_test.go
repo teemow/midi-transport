@@ -51,7 +51,7 @@ func TestSendRejectsMIDI(t *testing.T) {
 // fakeConsole starts a UDP server on loopback. For every received packet it
 // invokes reply (if non-nil) with the parsed messages and the sender address,
 // so a test can mimic the X32 echoing values / mirroring /xremote.
-func fakeConsole(t *testing.T, reply func(pc *net.UDPConn, src *net.UDPAddr, msgs []decodedMessage)) *net.UDPConn {
+func fakeConsole(t *testing.T, reply func(pc *net.UDPConn, src *net.UDPAddr, msgs []Message)) *net.UDPConn {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -64,7 +64,7 @@ func fakeConsole(t *testing.T, reply func(pc *net.UDPConn, src *net.UDPAddr, msg
 			if err != nil {
 				return
 			}
-			msgs, derr := decodePacket(buf[:n])
+			msgs, derr := DecodePacket(buf[:n])
 			if derr != nil {
 				continue
 			}
@@ -79,10 +79,10 @@ func fakeConsole(t *testing.T, reply func(pc *net.UDPConn, src *net.UDPAddr, msg
 func TestListenReceivesXRemoteMirror(t *testing.T) {
 	// The fake console mirrors a fader change back whenever it sees /xremote —
 	// exactly how the X32 feedback path works.
-	pc := fakeConsole(t, func(pc *net.UDPConn, src *net.UDPAddr, msgs []decodedMessage) {
+	pc := fakeConsole(t, func(pc *net.UDPConn, src *net.UDPAddr, msgs []Message) {
 		for _, m := range msgs {
-			if m.addr == "/xremote" {
-				reply, _ := encodeMessage("/ch/01/mix/fader", []any{float32(0.42)})
+			if m.Addr == "/xremote" {
+				reply, _ := EncodeMessage("/ch/01/mix/fader", []any{float32(0.42)})
 				_, _ = pc.WriteToUDP(reply, src)
 			}
 		}

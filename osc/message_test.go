@@ -9,7 +9,7 @@ func TestEncodeMessageKnownBytes(t *testing.T) {
 	// /ch/05/mix/fader (float 0.5). Address is 16 chars -> 17 with null ->
 	// padded to 20; type tag ",f" -> 3 with null -> padded to 4; arg 0.5 =
 	// 0x3F000000.
-	got, err := encodeMessage("/ch/05/mix/fader", []any{float32(0.5)})
+	got, err := EncodeMessage("/ch/05/mix/fader", []any{float32(0.5)})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -22,7 +22,7 @@ func TestEncodeMessageKnownBytes(t *testing.T) {
 }
 
 func TestEncodeNoArgs(t *testing.T) {
-	got, err := encodeMessage("/xremote", nil)
+	got, err := EncodeMessage("/xremote", nil)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestEncodeNoArgs(t *testing.T) {
 }
 
 func TestEncodeRejectsBadAddress(t *testing.T) {
-	if _, err := encodeMessage("noslash", nil); err == nil {
+	if _, err := EncodeMessage("noslash", nil); err == nil {
 		t.Fatalf("expected error for address without leading slash")
 	}
 }
@@ -56,30 +56,30 @@ func TestRoundTrip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.addr, func(t *testing.T) {
-			pkt, err := encodeMessage(tc.addr, tc.args)
+			pkt, err := EncodeMessage(tc.addr, tc.args)
 			if err != nil {
 				t.Fatalf("encode: %v", err)
 			}
-			msgs, err := decodePacket(pkt)
+			msgs, err := DecodePacket(pkt)
 			if err != nil {
 				t.Fatalf("decode: %v", err)
 			}
 			if len(msgs) != 1 {
 				t.Fatalf("got %d messages, want 1", len(msgs))
 			}
-			if msgs[0].addr != tc.addr {
-				t.Fatalf("addr = %q, want %q", msgs[0].addr, tc.addr)
+			if msgs[0].Addr != tc.addr {
+				t.Fatalf("addr = %q, want %q", msgs[0].Addr, tc.addr)
 			}
-			if !reflect.DeepEqual(msgs[0].args, tc.args) {
-				t.Fatalf("args = %#v, want %#v", msgs[0].args, tc.args)
+			if !reflect.DeepEqual(msgs[0].Args, tc.args) {
+				t.Fatalf("args = %#v, want %#v", msgs[0].Args, tc.args)
 			}
 		})
 	}
 }
 
 func TestDecodeBundle(t *testing.T) {
-	m1, _ := encodeMessage("/ch/01/mix/fader", []any{float32(0.5)})
-	m2, _ := encodeMessage("/ch/02/mix/fader", []any{float32(0.25)})
+	m1, _ := EncodeMessage("/ch/01/mix/fader", []any{float32(0.5)})
+	m2, _ := EncodeMessage("/ch/02/mix/fader", []any{float32(0.25)})
 
 	bundle := []byte("#bundle\x00")
 	bundle = append(bundle, make([]byte, 8)...) // timetag
@@ -88,11 +88,11 @@ func TestDecodeBundle(t *testing.T) {
 	bundle = appendInt32(bundle, int32(len(m2)))
 	bundle = append(bundle, m2...)
 
-	msgs, err := decodePacket(bundle)
+	msgs, err := DecodePacket(bundle)
 	if err != nil {
 		t.Fatalf("decode bundle: %v", err)
 	}
-	if len(msgs) != 2 || msgs[0].addr != "/ch/01/mix/fader" || msgs[1].addr != "/ch/02/mix/fader" {
+	if len(msgs) != 2 || msgs[0].Addr != "/ch/01/mix/fader" || msgs[1].Addr != "/ch/02/mix/fader" {
 		t.Fatalf("bundle msgs = %+v", msgs)
 	}
 }

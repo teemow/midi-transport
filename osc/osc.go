@@ -1,15 +1,12 @@
 // Package osc implements the OSC/UDP transport, used for the Behringer X32.
 // Endpoints are host:port targets (port defaults to 10023, the X32's OSC
-// server); there is no pairing. Send marshals a transport.Event's OSCAddr +
-// OSCArgs into an OSC packet; Listen reuses the same UDP socket to receive the
-// console's replies — and periodically (re)sends /xremote so the X32 mirrors
-// every parameter change back to us, which is the cheap feedback/reconcile
-// path (see docs/research/x32.md).
+// server). Send, Query and Listen share one connected socket per endpoint.
+// Query reads a value without subscribing. By default Listen periodically
+// sends /xremote so the X32 mirrors changes back to the caller.
 package osc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -33,7 +30,7 @@ type Transport struct {
 	xremoteEvery time.Duration
 
 	mu    sync.Mutex
-	conns map[string]*net.UDPConn // endpoint id -> connected UDP socket
+	conns map[string]*endpoint // endpoint id -> connected UDP socket
 }
 
 // Option configures the transport.
@@ -48,11 +45,17 @@ func WithXRemoteInterval(d time.Duration) Option {
 	}
 }
 
+// WithoutXRemote disables both the initial /xremote and renewals in Listen.
+// Query never subscribes, regardless of this option.
+func WithoutXRemote() Option {
+	return func(t *Transport) { t.xremoteEvery = 0 }
+}
+
 // New returns an OSC transport.
 func New(opts ...Option) (*Transport, error) {
 	t := &Transport{
 		xremoteEvery: defaultXRemoteInterval,
-		conns:        map[string]*net.UDPConn{},
+		conns:        map[string]*endpoint{},
 	}
 	for _, o := range opts {
 		o(t)
@@ -89,13 +92,16 @@ func (t *Transport) Connect(ctx context.Context, endpointID string) error {
 	if old := t.conns[endpointID]; old != nil {
 		_ = old.Close()
 	}
-	t.conns[endpointID] = conn
+	t.conns[endpointID] = &endpoint{
+		UDPConn:   conn,
+		listeners: make(map[chan transport.Event]func() bool),
+		pending:   make(map[string]chan reply),
+	}
 	t.mu.Unlock()
 	return nil
 }
 
-// Disconnect closes the endpoint's UDP socket, which also unblocks any Listen
-// read loop bound to it.
+// Disconnect closes the endpoint's UDP socket, listeners and pending queries.
 func (t *Transport) Disconnect(ctx context.Context, endpointID string) error {
 	t.mu.Lock()
 	conn := t.conns[endpointID]
@@ -116,7 +122,7 @@ func (t *Transport) Send(ctx context.Context, endpointID string, ev transport.Ev
 	if err != nil {
 		return err
 	}
-	pkt, err := encodeMessage(ev.OSCAddr, ev.OSCArgs)
+	pkt, err := EncodeMessage(ev.OSCAddr, ev.OSCArgs)
 	if err != nil {
 		return err
 	}
@@ -126,57 +132,10 @@ func (t *Transport) Send(ctx context.Context, endpointID string, ev transport.Ev
 	return nil
 }
 
-// Listen receives OSC replies from the console on the same socket it sends
-// from, parses each into a transport.Event, and periodically (re)sends
-// /xremote so the X32 mirrors parameter changes back to us. The returned
-// channel closes when ctx is done.
-func (t *Transport) Listen(ctx context.Context, endpointID string) (<-chan transport.Event, error) {
-	conn, err := t.connFor(endpointID)
-	if err != nil {
-		return nil, err
-	}
-	out := make(chan transport.Event, 64)
-
-	go t.xremoteLoop(ctx, conn)
-	go func() {
-		defer close(out)
-		buf := make([]byte, 64*1024)
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			// Bounded read deadline so we can notice ctx cancellation without
-			// closing the shared socket (Disconnect owns that).
-			_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-			n, err := conn.Read(buf)
-			if err != nil {
-				var nerr net.Error
-				if errors.As(err, &nerr) && nerr.Timeout() {
-					continue
-				}
-				return // socket closed (Disconnect) or fatal error
-			}
-			msgs, derr := decodePacket(buf[:n])
-			if derr != nil {
-				continue // ignore malformed packets
-			}
-			for _, m := range msgs {
-				ev := transport.Event{Kind: transport.OSCEvent, OSCAddr: m.addr, OSCArgs: m.args}
-				select {
-				case out <- ev:
-				case <-ctx.Done():
-					return
-				}
-			}
-		}
-	}()
-	return out, nil
-}
-
 // xremoteLoop sends /xremote immediately and then every xremoteEvery until ctx
 // is done, keeping the console's change-mirroring subscription alive.
 func (t *Transport) xremoteLoop(ctx context.Context, conn *net.UDPConn) {
-	pkt, err := encodeMessage("/xremote", nil)
+	pkt, err := EncodeMessage("/xremote", nil)
 	if err != nil {
 		return
 	}
@@ -196,7 +155,7 @@ func (t *Transport) xremoteLoop(ctx context.Context, conn *net.UDPConn) {
 	}
 }
 
-func (t *Transport) connFor(endpointID string) (*net.UDPConn, error) {
+func (t *Transport) connFor(endpointID string) (*endpoint, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	conn := t.conns[endpointID]
