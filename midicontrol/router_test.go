@@ -135,6 +135,7 @@ func TestLiveRouter(t *testing.T) {
 		writeFrame(t, c, bad)
 	}
 	writeFrame(t, c, ack)
+	ack.Zones = req.Zones // normalized from the request on receipt
 	if got := <-result; got.err != nil || !reflect.DeepEqual(got.ack, ack) {
 		t.Fatalf("switch %+v", got)
 	}
@@ -241,6 +242,10 @@ func TestRouterTimeoutAndReplacement(t *testing.T) {
 	}
 	ack := fixture[LiveRouterApplied](t, "liveRouterApplied")
 	writeFrame(t, old, ack)
+	waitFor(t, "late acknowledgement", func() bool { return len(ev.get()) == 1 })
+	if hello := a.Status().Hello; hello.Revision != 1 || !reflect.DeepEqual(hello.Zones, req.Zones) {
+		t.Fatalf("late route %+v", hello)
+	}
 	req.RequestID = "new"
 	ctx2, cancel2 := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel2()
@@ -265,11 +270,11 @@ func TestRouterTimeoutAndReplacement(t *testing.T) {
 	if got := <-stillPending; got.err != nil {
 		t.Fatalf("other peer %+v", got)
 	}
-	if a.Status().Hello.Revision != 0 || !slices.Equal(ev.get(), []string{"applied b"}) {
+	if a.Status().Hello.Revision != 0 || !slices.Equal(ev.get(), []string{"applied a", "applied b"}) {
 		t.Fatalf("late dispatch %v", ev.get())
 	}
 	writeFrame(t, replacement, ack)
-	if got := <-newResult; got.err != nil || !slices.Equal(ev.get(), []string{"applied b", "applied a"}) {
+	if got := <-newResult; got.err != nil || !slices.Equal(ev.get(), []string{"applied a", "applied b", "applied a"}) {
 		t.Fatalf("replacement %+v, events %v", got, ev.get())
 	}
 }
@@ -278,7 +283,7 @@ func TestWriterBounded(t *testing.T) {
 	// With no consumer the queue stays full, like a stalled writer. A
 	// canceled caller and a disconnect both leave immediately.
 	h := NewHub()
-	p := &peer{queue: make(chan write, queueDepth), done: make(chan struct{})}
+	p := &peer{conn: &websocket.Conn{}, queue: make(chan write, queueDepth), done: make(chan struct{})}
 	h.peer = p
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
