@@ -152,7 +152,15 @@ func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterAppl
 	defer func() {
 		h.mu.Lock()
 		if p.pending[req.RequestID] == pending {
-			delete(p.pending, req.RequestID)
+			// A timeout can race a real render. Keep correlation in the
+			// bounded pending set so a late reply still reaches the recorder.
+			if ctx.Err() != nil && p.hello.Revision == req.ExpectedRevision {
+				pending.result = nil
+				pending.request.Targets = nil
+				pending.request.Zones = slices.Clone(req.Zones)
+			} else {
+				delete(p.pending, req.RequestID)
+			}
 		}
 		h.mu.Unlock()
 	}()
@@ -181,7 +189,7 @@ func (h *Hub) acknowledge(device string, gen uint64, ack LiveRouterApplied, cb D
 		return
 	}
 	pending := h.peer.pending[ack.RequestID]
-	if !h.peer.apply(ack, pending) {
+	if !h.peer.apply(&ack, pending) {
 		h.mu.Unlock()
 		return
 	}
@@ -191,14 +199,14 @@ func (h *Hub) acknowledge(device string, gen uint64, ack LiveRouterApplied, cb D
 		event.Zones = slices.Clone(ack.Zones)
 		cb.OnLiveRouterApplied(device, gen, event)
 	}
-	if pending != nil {
+	if pending != nil && pending.result != nil {
 		pending.result <- ack
 	}
 }
 
 // apply runs under h.mu. Replies to unknown requests and stale revisions must
 // never look like a local change. Only the peer can advance a revision.
-func (p *peer) apply(ack LiveRouterApplied, pending *pendingRoute) bool {
+func (p *peer) apply(ack *LiveRouterApplied, pending *pendingRoute) bool {
 	if ack.RequestID == "" {
 		if ack.Error != "" || (p.hello.SessionID != "" && ack.SessionID != p.hello.SessionID) {
 			return false
@@ -219,11 +227,16 @@ func (p *peer) apply(ack LiveRouterApplied, pending *pendingRoute) bool {
 		p.hello.Revision = ack.Revision
 		p.hello.Target = ack.Target
 		p.hello.SessionID = ack.SessionID
-		p.hello.Zones = slices.Clone(ack.Zones)
 		if pending != nil {
 			p.hello.InputChannel = pending.request.InputChannel
 			if ack.Zones == nil {
-				p.hello.Zones = slices.Clone(pending.request.Zones)
+				ack.Zones = slices.Clone(pending.request.Zones)
+			}
+		}
+		p.hello.Zones = slices.Clone(ack.Zones)
+		for id, waiting := range p.pending {
+			if waiting.result == nil && waiting.request.ExpectedRevision < ack.Revision {
+				delete(p.pending, id)
 			}
 		}
 	}

@@ -130,7 +130,7 @@ func (h *Hub) Connect(remote string, conn *websocket.Conn) uint64 {
 func (h *Hub) Disconnect(conn *websocket.Conn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.peer == nil || h.peer.conn != conn {
+	if conn == nil || h.peer == nil || h.peer.conn != conn {
 		return false
 	}
 	close(h.peer.done)
@@ -225,6 +225,15 @@ func (h *Hub) submit(w write, feature string, route *pendingRoute) (*peer, error
 		}
 		if p.pending[req.RequestID] != nil {
 			return nil, fmt.Errorf("duplicate liveRouter request %q", req.RequestID)
+		}
+		if len(p.pending) >= queueDepth {
+			// Evict a timed-out request before refusing a new one.
+			for id, waiting := range p.pending {
+				if waiting.result == nil {
+					delete(p.pending, id)
+					break
+				}
+			}
 		}
 		if len(p.pending) >= queueDepth {
 			return nil, ErrQueueFull
