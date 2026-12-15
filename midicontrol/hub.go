@@ -1,7 +1,7 @@
 // Package midicontrol is the off-MCP LAN listener that terminates the
 // ProbeMidiBrain control channel (github.com/teemow/stagebox) and lets an
 // agent push MIDI into the rig — notes, CC, program change, pitch bend,
-// channel pressure and transport — by having the brain AUv3 emit them on its
+// pressure and transport — by having the brain AUv3 emit them on its
 // host MIDI-out at render time.
 //
 // It is the symmetric counterpart of internal/audiotap: where the audio tap is
@@ -21,6 +21,7 @@ package midicontrol
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ import (
 // and emits the corresponding MIDI 1.0 bytes from its realtime render block.
 //
 // Type is one of: "noteOn", "noteOff", "cc", "pc", "pitchBend",
-// "channelPressure", "transport". Channel is 1-16 (ignored for transport).
+// "channelPressure", "polyPressure", "transport". Channel is 1-16 (ignored for transport).
 // The remaining fields are interpreted per Type. A brain that does not know a
 // type drops the frame, so a newer type reaches an older brain harmlessly.
 type Command struct {
@@ -40,7 +41,7 @@ type Command struct {
 
 	Channel int `json:"channel,omitempty"`
 
-	// noteOn / noteOff. Not omitempty: note 0 and velocity 0 are meaningful
+	// noteOn / noteOff / polyPressure. Not omitempty: note 0 and velocity 0 are meaningful
 	// (note 0 = C-1; velocity 0 = note-off), so the field must stay on the wire
 	// rather than relying on the brain's zero-default.
 	Note     int `json:"note"`
@@ -48,7 +49,7 @@ type Command struct {
 
 	// cc. Not omitempty: controller 0 (Bank Select MSB) and value 0 (knob to
 	// minimum) are common and meaningful. Value is also a pitchBend's 14-bit
-	// value (0..PitchBendMax, PitchBendCentre at rest) and a channelPressure's
+	// value (0..PitchBendMax, PitchBendCentre at rest) and a channelPressure or polyPressure command's
 	// value (0..127).
 	Controller int `json:"controller"`
 	Value      int `json:"value"`
@@ -60,74 +61,97 @@ type Command struct {
 	Action string `json:"action,omitempty"`
 }
 
-// Hub tracks the single connected ProbeMidiBrain of one device and serializes
-// command frames to it. A second connection replaces the first (one brain per
-// device) and closes it. All state access is mutex-guarded; the WebSocket read
-// loop registers/unregisters the connection and MCP tool calls push commands,
-// on different goroutines.
+// Hub owns one peer per device. Its mutex protects the current generation,
+// status and in-flight requests. It is never held across network I/O.
 type Hub struct {
-	mu          sync.Mutex
+	mu         sync.Mutex
+	peer       *peer
+	generation uint64
+	lastSendAt time.Time
+	sent       int64
+}
+
+type peer struct {
 	conn        *websocket.Conn
 	remote      string
 	connectedAt time.Time
-	lastSendAt  time.Time
-	sent        int64
+	hello       *Hello
+	pending     map[string]*pendingRoute
+	queue       chan write
+	done        chan struct{}
 }
+
+type write struct {
+	ctx    context.Context
+	data   []byte
+	result chan error
+}
+
+const queueDepth = 64
 
 // NewHub returns an empty hub with no brain connected.
-func NewHub() *Hub {
-	return &Hub{}
-}
+func NewHub() *Hub { return &Hub{} }
 
-// CloseReasonReplaced is the reason of the normal close a Hub sends to a brain
-// connection a newer one replaced. A brain that reads it knows another brain
-// took the channel over, and need not dial straight back in.
+// CloseReasonReplaced tells an older brain not to dial straight back in.
 const CloseReasonReplaced = "replaced by a newer connection"
 
-// Connect registers the live brain connection from remote, replacing any
-// previous one. The replaced connection is closed with a normal close
-// (CloseReasonReplaced), so its brain learns it lost the channel instead of
-// idling on a socket nobody writes to. The close handshake runs in the
-// background: a peer that is already gone cannot hold up the new connection.
-func (h *Hub) Connect(remote string, conn *websocket.Conn) {
+// Connect returns a generation unique within this hub. Replacement invalidates
+// the old writer and its waiters immediately, before the close handshake.
+func (h *Hub) Connect(remote string, conn *websocket.Conn) uint64 {
 	h.mu.Lock()
-	old := h.conn
-	h.conn = conn
-	h.remote = remote
-	h.connectedAt = time.Now()
-	h.mu.Unlock()
-	if old != nil && old != conn {
-		go func() { _ = old.Close(websocket.StatusNormalClosure, CloseReasonReplaced) }()
+	old := h.peer
+	if old != nil {
+		if old.conn == conn {
+			gen := h.generation
+			h.mu.Unlock()
+			return gen
+		}
+		close(old.done)
 	}
+	p := &peer{
+		conn: conn, remote: remote, connectedAt: time.Now(),
+		pending: make(map[string]*pendingRoute),
+		queue:   make(chan write, queueDepth), done: make(chan struct{}),
+	}
+	h.generation++
+	gen := h.generation
+	h.peer = p
+	h.mu.Unlock()
+
+	go h.writer(p)
+	if old != nil {
+		go func() { _ = old.conn.Close(websocket.StatusNormalClosure, CloseReasonReplaced) }()
+	}
+	return gen
 }
 
-// Disconnect clears the live connection if it is still the one passed in, and
-// reports whether it did. A connection a newer one replaced reports false, so
-// its late read loop neither tears down the newer connection nor announces that
-// no brain is connected.
+// Disconnect clears only the given connection, so a late read loop can never
+// tear down its replacement.
 func (h *Hub) Disconnect(conn *websocket.Conn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if conn == nil || h.conn != conn {
+	if h.peer == nil || h.peer.conn != conn {
 		return false
 	}
-	h.conn = nil
-	h.remote = ""
+	close(h.peer.done)
+	h.peer = nil
 	return true
 }
 
-// Connected reports whether a brain is currently connected.
 func (h *Hub) Connected() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.conn != nil
+	return h.peer != nil
 }
 
 // Remote returns the address of the connected brain (empty when none).
 func (h *Hub) Remote() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.remote
+	if h.peer == nil {
+		return ""
+	}
+	return h.peer.remote
 }
 
 // ErrNoBrain is returned by Send when no ProbeMidiBrain is connected.
@@ -139,38 +163,118 @@ func (errNoBrain) Error() string {
 	return "no ProbeMidiBrain connected to the /midi-control channel"
 }
 
-// Send marshals cmd and writes it to the connected brain as a TEXT frame. It
-// returns ErrNoBrain when nothing is connected so callers can fall back to a
-// hardware transport. Writes are serialized under the hub mutex; command rate
-// is agent-driven (low), so holding the lock across the write is acceptable.
+// Send writes a MIDI command. Only new commands require an announced feature.
 func (h *Hub) Send(ctx context.Context, cmd Command) error {
 	return h.SendJSON(ctx, cmd)
 }
 
-// SendJSON marshals an arbitrary frame (e.g. a ControlSurface manifest) and
-// writes it to the connected brain as a TEXT frame, with the same ErrNoBrain
-// and serialization semantics as Send. The brain drops unknown frame types, so
-// pushing newer frames to an older brain is safe.
+// SendJSON queues one frame and waits for the write. A full queue returns
+// ErrQueueFull immediately. A canceled queued frame is skipped by the writer.
 func (h *Hub) SendJSON(ctx context.Context, frame any) error {
 	data, err := json.Marshal(frame)
 	if err != nil {
 		return err
 	}
+	var feature string
+	if cmd, ok := frame.(Command); ok && cmd.Type == TypePolyPressure {
+		feature = cmd.Type
+	}
+	_, err = h.enqueue(ctx, data, feature, nil)
+	return err
+}
+
+// enqueue registers the reply and submits the write on the same connection.
+// Reconnecting between these steps must never forward a stale command.
+func (h *Hub) enqueue(ctx context.Context, data []byte, feature string, route *pendingRoute) (*peer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w := write{ctx, data, make(chan error, 1)}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.conn == nil {
-		return ErrNoBrain
+	p, err := h.submit(w, feature, route)
+	h.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	if err := h.conn.Write(ctx, websocket.MessageText, data); err != nil {
-		return err
+	select {
+	case <-ctx.Done():
+		return p, ctx.Err()
+	case <-p.done:
+		return p, ErrDisconnected
+	case err := <-w.result:
+		return p, err
 	}
-	h.lastSendAt = time.Now()
-	h.sent++
-	return nil
+}
+
+// submit runs under h.mu. The writer never waits for space here.
+func (h *Hub) submit(w write, feature string, route *pendingRoute) (*peer, error) {
+	p := h.peer
+	if p == nil {
+		return nil, ErrNoBrain
+	}
+	if feature != "" && !p.hello.Supports(feature) {
+		return nil, fmt.Errorf("%w: %s", ErrUnavailable, feature)
+	}
+	if p.hello != nil && len(w.data) > p.hello.MaxFrameBytes {
+		return nil, fmt.Errorf("frame of %d bytes exceeds peer's limit of %d", len(w.data), p.hello.MaxFrameBytes)
+	}
+	if route != nil {
+		req := route.request
+		if req.Generation != 0 && req.Generation != h.generation {
+			return nil, ErrDisconnected
+		}
+		if p.pending[req.RequestID] != nil {
+			return nil, fmt.Errorf("duplicate liveRouter request %q", req.RequestID)
+		}
+		if len(p.pending) >= queueDepth {
+			return nil, ErrQueueFull
+		}
+	}
+	select {
+	case p.queue <- w:
+		if route != nil {
+			p.pending[route.request.RequestID] = route
+		}
+		return p, nil
+	default:
+		return nil, ErrQueueFull
+	}
+}
+
+func (h *Hub) writer(p *peer) {
+	for {
+		select {
+		case <-p.done:
+			return
+		case w := <-p.queue:
+			if w.ctx.Err() != nil {
+				continue
+			}
+			select {
+			case <-p.done:
+				return
+			default:
+			}
+			err := p.conn.Write(w.ctx, websocket.MessageText, w.data)
+			h.mu.Lock()
+			if h.peer != p {
+				h.mu.Unlock()
+				return
+			}
+			if err == nil {
+				h.lastSendAt = time.Now()
+				h.sent++
+			}
+			h.mu.Unlock()
+			w.result <- err
+		}
+	}
 }
 
 // Status is the read-only view of the control channel.
 type Status struct {
+	Generation     uint64 `json:"generation"`
+	Hello          *Hello `json:"hello,omitempty"`
 	Connected      bool   `json:"connected"`
 	Remote         string `json:"remote,omitempty"`
 	ConnectedForMS int64  `json:"connected_for_ms,omitempty"`
@@ -182,14 +286,13 @@ type Status struct {
 func (h *Hub) Status() Status {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := Status{
-		Connected: h.conn != nil,
-		Remote:    h.remote,
-		Sent:      h.sent,
-	}
+	st := Status{Generation: h.generation, Sent: h.sent}
 	now := time.Now()
-	if h.conn != nil && !h.connectedAt.IsZero() {
-		st.ConnectedForMS = now.Sub(h.connectedAt).Milliseconds()
+	if p := h.peer; p != nil {
+		st.Connected = true
+		st.Remote = p.remote
+		st.ConnectedForMS = now.Sub(p.connectedAt).Milliseconds()
+		st.Hello = p.hello.clone()
 	}
 	if !h.lastSendAt.IsZero() {
 		st.LastSendAgeMS = now.Sub(h.lastSendAt).Milliseconds()
