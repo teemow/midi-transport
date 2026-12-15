@@ -1,0 +1,12 @@
+{
+  "type": "hello",
+  "protocolVersion": 1,
+  "features": ["liveRouter", "polyPressure"],
+  "midiOutputs": ["ProbeMidiBrain", "LiveKeys"],
+  "maxFrameBytes": 65536,
+  "sampleRate": 48000,
+  "revision": 0,
+  "target": "",
+  "sessionId": "",
+  "zones": []
+}

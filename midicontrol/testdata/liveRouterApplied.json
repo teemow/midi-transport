@@ -1,0 +1,8 @@
+{
+  "type": "liveRouterApplied",
+  "requestId": "r1",
+  "sessionId": "s1",
+  "revision": 1,
+  "target": "piano",
+  "renderSample": 1234
+}

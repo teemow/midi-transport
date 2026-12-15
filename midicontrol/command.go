@@ -92,6 +92,8 @@ const (
 	// TypeChannelPressure is channel pressure (aftertouch) on Channel at
 	// Value, 0..127.
 	TypeChannelPressure = "channelPressure"
+	// TypePolyPressure applies Value (0..127) to Note on Channel.
+	TypePolyPressure = "polyPressure"
 )
 
 // PitchBendCentre is a pitch bend at rest, and PitchBendMax its highest
@@ -103,7 +105,7 @@ const (
 
 // CommandFromMIDI decodes a raw MIDI 1.0 channel/realtime message into the
 // brain command frame the LAN channel speaks. ok is false for messages the
-// brain protocol does not model (polyphonic aftertouch, SysEx, clock), so
+// brain protocol does not model (SysEx, clock), so
 // callers skip them — the brain cannot re-emit them inside AUM.
 //
 // It lives with Command (its target type) so both the auv3midi transport (the
@@ -146,6 +148,11 @@ func CommandFromMIDI(data []byte) (Command, bool) {
 		return Command{Type: "noteOn", Channel: ch, Note: d1(), Velocity: d2()}, true
 	case 0x80: // note-off
 		return Command{Type: "noteOff", Channel: ch, Note: d1(), Velocity: d2()}, true
+	case 0xA0:
+		if len(data) < 3 {
+			return Command{}, false
+		}
+		return Command{Type: TypePolyPressure, Channel: ch, Note: d1(), Value: d2()}, true
 	case 0xB0: // control change
 		return Command{Type: "cc", Channel: ch, Controller: d1(), Value: d2()}, true
 	case 0xC0: // program change
