@@ -43,6 +43,7 @@ type Callbacks struct {
 	OnPeerSessionSwitch func(generation uint64, program int)
 	OnHello             func(generation uint64, hello Hello)
 	OnLiveRouterApplied func(generation uint64, ack LiveRouterApplied)
+	OnLiveKeysActivity  func(generation uint64, activity LiveKeysActivity)
 }
 
 // DeviceCallbacks are Callbacks that name the device whose brain the event is
@@ -58,6 +59,7 @@ type DeviceCallbacks struct {
 	OnPeerSessionSwitch func(device string, generation uint64, program int)
 	OnHello             func(device string, generation uint64, hello Hello)
 	OnLiveRouterApplied func(device string, generation uint64, ack LiveRouterApplied)
+	OnLiveKeysActivity  func(device string, generation uint64, activity LiveKeysActivity)
 }
 
 // perDevice adapts single-hub callbacks to the device-aware shape.
@@ -86,6 +88,9 @@ func (cb Callbacks) perDevice() DeviceCallbacks {
 	}
 	if cb.OnLiveRouterApplied != nil {
 		dc.OnLiveRouterApplied = func(_ string, g uint64, ack LiveRouterApplied) { cb.OnLiveRouterApplied(g, ack) }
+	}
+	if cb.OnLiveKeysActivity != nil {
+		dc.OnLiveKeysActivity = func(_ string, g uint64, a LiveKeysActivity) { cb.OnLiveKeysActivity(g, a) }
 	}
 	return dc
 }
@@ -236,19 +241,11 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		h.acknowledge(device, gen, ack, cb)
 	case LiveKeysActivityType:
 		var a LiveKeysActivity
-		if json.Unmarshal(data, &a) != nil || a.SessionID == "" {
+		if json.Unmarshal(data, &a) != nil || a.SessionID == "" || !h.acceptActivity(gen, a) {
 			return
 		}
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.peer != nil && h.generation == gen {
-			hello := h.peer.hello
-			if hello.Supports(LiveRouterType) && hello.SessionID == a.SessionID && hello.Revision == a.Revision && hello.EventCount <= a.EventCount {
-				hello.EventCount = a.EventCount
-				if hello.FirstNoteSample == nil {
-					hello.FirstNoteSample = a.FirstNoteSample
-				}
-			}
+		if cb.OnLiveKeysActivity != nil {
+			cb.OnLiveKeysActivity(device, gen, a)
 		}
 	case SessionSwitchType:
 		h.mu.Lock()
@@ -264,4 +261,26 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 			cb.OnPeerSessionSwitch(device, gen, *frame.Program)
 		}
 	}
+}
+
+// A first note may arrive just after the event count that includes it.
+// Accept that update once even if the count hasn't advanced.
+func (h *Hub) acceptActivity(gen uint64, a LiveKeysActivity) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.peer == nil || h.generation != gen {
+		return false
+	}
+	hello := h.peer.hello
+	if !hello.Supports(LiveRouterType) || hello.SessionID != a.SessionID || hello.Revision != a.Revision ||
+		a.EventCount < hello.EventCount {
+		return false
+	}
+	if hello.FirstNoteSample == nil && a.FirstNoteSample != nil {
+		hello.FirstNoteSample = cloneSample(a.FirstNoteSample)
+	} else if a.EventCount == hello.EventCount {
+		return false
+	}
+	hello.EventCount = a.EventCount
+	return true
 }

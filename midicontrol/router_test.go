@@ -426,3 +426,50 @@ func TestLiveRouterRetryAndReconnect(t *testing.T) {
 		t.Fatalf("reconnected: %+v", got)
 	}
 }
+
+func TestLiveKeysActivityBeforeNextSwitch(t *testing.T) {
+	h := NewHub()
+	mux := http.NewServeMux()
+	received := make(chan LiveKeysActivity, 4)
+	switched := make(chan struct{}, 2)
+	Register(mux, h, Callbacks{
+		OnLiveKeysActivity: func(gen uint64, a LiveKeysActivity) {
+			if st := h.Status(); gen != st.Generation || st.Hello.EventCount != a.EventCount {
+				t.Errorf("activity outside current generation: %+v", st)
+			}
+			if a.FirstNoteSample != nil {
+				*a.FirstNoteSample = -1 // callers must not mutate the cached status
+				if *h.Status().Hello.FirstNoteSample != 1800 {
+					t.Error("shared first note sample")
+				}
+			}
+			received <- a
+		},
+		OnLiveRouterApplied: func(_ uint64, ack LiveRouterApplied) {
+			switched <- struct{}{}
+		},
+	})
+	url, _ := controlServer(t, mux)
+	c := liveBrain(t, h, url, "")
+	ack := fixture[LiveRouterApplied](t, "liveRouterApplied")
+	ack.RequestID = ""
+	ack.Revision = 2
+	writeFrame(t, c, ack)
+	a := fixture[LiveKeysActivity](t, "liveKeysActivity")
+	countOnly := a
+	countOnly.FirstNoteSample = nil
+	writeFrame(t, c, countOnly)
+	writeFrame(t, c, a)
+	writeFrame(t, c, a) // duplicate
+	a.Revision--
+	writeFrame(t, c, a) // previous route
+	ack.Revision++
+	writeFrame(t, c, ack)
+	waitFor(t, "second switch", func() bool { return len(switched) == 2 })
+	if len(received) != 2 || (<-received).FirstNoteSample != nil || (<-received).FirstNoteSample == nil {
+		t.Fatal("expected only the count and its first note before the next switch")
+	}
+	if st := h.Status(); st.Hello.FirstNoteSample != nil || st.Hello.EventCount != 0 {
+		t.Fatal("new route inherited activity")
+	}
+}
