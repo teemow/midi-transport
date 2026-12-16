@@ -17,7 +17,7 @@ type endpoint struct {
 	*net.UDPConn
 	mu         sync.Mutex
 	reading    bool
-	pending    map[string]chan reply
+	pending    map[string]*pendingQuery
 	listeners  map[chan transport.Event]func() bool // stop the context callback
 	stopRemote context.CancelFunc
 	interrupt  func()
@@ -27,6 +27,23 @@ type endpoint struct {
 type reply struct {
 	args []any
 	err  error
+}
+
+// Protected by endpoint.mu until done closes, then immutable.
+type pendingQuery struct {
+	done    chan struct{}
+	waiters int
+	reply
+}
+
+// finish runs with e.mu held. A late write error must not complete a new
+// query for the same address after the reader already delivered a reply.
+func (e *endpoint) finish(address string, q *pendingQuery, r reply) {
+	if e.pending[address] == q {
+		delete(e.pending, address)
+		q.reply = r
+		close(q.done)
+	}
 }
 
 // Keep the original backpressure for a single listener. If it fills its
@@ -50,9 +67,10 @@ func (e *endpoint) Close() error {
 
 // Query sends address without arguments and returns the first matching
 // reply's arguments. Give ctx a deadline to override the one-second timeout.
-// Queries for distinct addresses can run concurrently. OSC has no request ID,
-// so a second outstanding query for the same address is refused. A mirrored
-// change at that address is indistinguishable from a reply.
+// Concurrent callers for the same endpoint and address share one request.
+// Each has its own deadline and receives its own copy of the arguments.
+// OSC has no request ID, so a mirrored change at that address is
+// indistinguishable from a reply.
 func (t *Transport) Query(ctx context.Context, endpointID, address string) ([]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -71,36 +89,49 @@ func (t *Transport) Query(ctx context.Context, endpointID, address string) ([]an
 		defer cancel()
 	}
 
-	ch := make(chan reply, 1)
 	conn.lockForUpdate()
-	if conn.pending[address] != nil {
-		conn.mu.Unlock()
-		return nil, fmt.Errorf("osc: already querying %s on %s", address, endpointID)
+	q := conn.pending[address]
+	first := q == nil
+	if first {
+		q = &pendingQuery{done: make(chan struct{})}
+		conn.pending[address] = q
+		conn.startReader()
 	}
-	conn.pending[address] = ch
-	conn.startReader()
+	q.waiters++
 	conn.mu.Unlock()
-	defer func() {
-		conn.lockForUpdate()
-		delete(conn.pending, address)
-		conn.mu.Unlock()
-	}()
 
-	if _, err := conn.Write(pkt); err != nil {
-		return nil, fmt.Errorf("osc: query %s on %s: %w", address, endpointID, err)
+	if first {
+		if _, err := conn.Write(pkt); err != nil {
+			conn.mu.Lock()
+			conn.finish(address, q, reply{err: fmt.Errorf("osc: query %s on %s: %w", address, endpointID, err)})
+			conn.mu.Unlock()
+		}
 	}
 	select {
-	case r := <-ch:
-		return r.args, r.err
+	case <-q.done:
+		if q.waiters > 1 {
+			return cloneArgs(q.args), q.err
+		}
+		return q.args, q.err
 	case <-ctx.Done():
+		conn.mu.Lock()
+		if conn.pending[address] == q {
+			q.waiters--
+			if q.waiters == 0 {
+				delete(conn.pending, address)
+			}
+		}
+		conn.mu.Unlock()
 		return nil, ctx.Err()
 	}
 }
 
 // Listen streams incoming messages, including query replies, until ctx is
 // done or the socket closes. Listeners share one /xremote subscription unless
-// WithoutXRemote was set. Drain each listener promptly. An overflowing listener
-// can lose messages but never blocks other listeners or queries.
+// WithoutXRemote was set. Drain each listener promptly. A new listener or
+// query can interrupt delivery to a full buffer and drop the event in flight.
+// Once started by Listen or Query, the reader drains the socket even between
+// calls. Messages with no listener or matching query are discarded.
 func (t *Transport) Listen(ctx context.Context, endpointID string) (<-chan transport.Event, error) {
 	conn, err := t.connFor(endpointID)
 	if err != nil {
@@ -109,7 +140,7 @@ func (t *Transport) Listen(ctx context.Context, endpointID string) (<-chan trans
 	out := make(chan transport.Event, 64)
 	conn.lockForUpdate()
 	defer conn.mu.Unlock()
-	if len(conn.listeners) == 0 && t.xremoteEvery > 0 {
+	if len(conn.listeners) == 0 && !t.noXRemote {
 		remote, cancel := context.WithCancel(context.Background())
 		conn.stopRemote = cancel
 		go t.xremoteLoop(remote, conn.UDPConn)
@@ -153,11 +184,8 @@ func (e *endpoint) readLoop() {
 			for out := range e.listeners {
 				e.removeListener(out)
 			}
-			for _, ch := range e.pending {
-				select {
-				case ch <- reply{err: err}:
-				default: // already answered
-				}
+			for addr, q := range e.pending {
+				e.finish(addr, q, reply{err: err})
 			}
 			e.mu.Unlock()
 			return
@@ -172,6 +200,17 @@ func (e *endpoint) readLoop() {
 	}
 }
 
+// Each listener or query caller owns its slice, including blob arguments.
+func cloneArgs(args []any) []any {
+	out := slices.Clone(args)
+	for i, a := range out {
+		if b, ok := a.([]byte); ok {
+			out[i] = slices.Clone(b)
+		}
+	}
+	return out
+}
+
 func (e *endpoint) dispatch(m Message) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -181,14 +220,8 @@ func (e *endpoint) dispatch(m Message) {
 	query := e.pending[m.Addr]
 	for out := range e.listeners {
 		args := m.Args
-		// Every caller owns its slice, including any blob arguments.
 		if query != nil || len(e.listeners) > 1 {
-			args = slices.Clone(args)
-			for i, a := range args {
-				if b, ok := a.([]byte); ok {
-					args[i] = slices.Clone(b)
-				}
-			}
+			args = cloneArgs(args)
 		}
 		ev := transport.Event{Kind: transport.OSCEvent, OSCAddr: m.Addr, OSCArgs: args}
 		select {
@@ -210,9 +243,6 @@ func (e *endpoint) dispatch(m Message) {
 		}
 	}
 	if query != nil {
-		select {
-		case query <- reply{args: m.Args}:
-		default: // the first reply wins
-		}
+		e.finish(m.Addr, query, reply{args: m.Args})
 	}
 }

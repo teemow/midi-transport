@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -74,6 +75,47 @@ func (p peer) query(ctx context.Context, address string) <-chan reply {
 	return done
 }
 
+// Wait for both callers to be registered before replying, cancelling or
+// disconnecting. Only the first caller should produce a datagram.
+func (p peer) queryPair(t *testing.T, ctx context.Context, address string) (<-chan reply, <-chan reply, *net.UDPAddr) {
+	t.Helper()
+	first := p.query(ctx, address)
+	addr, src := p.request(t)
+	if addr != address {
+		t.Fatalf("got request %q, want %q", addr, address)
+	}
+	second := p.query(t.Context(), address)
+	conn, err := p.tr.connFor(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(time.Second)
+	for {
+		conn.mu.Lock()
+		q := conn.pending[address]
+		joined := q != nil && q.waiters == 2
+		conn.mu.Unlock()
+		if joined {
+			return first, second, src
+		}
+		if time.Now().After(until) {
+			t.Fatal("second query did not join the first")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (p peer) noRequest(t *testing.T) {
+	t.Helper()
+	if err := p.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [128]byte
+	if n, _, err := p.ReadFromUDP(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected no datagram, got %q (%v)", buf[:n], err)
+	}
+}
+
 func TestQueryConcurrentOutOfOrder(t *testing.T) {
 	p := newPeer(t)
 	a := p.query(t.Context(), "/a")
@@ -125,13 +167,7 @@ func TestQueryWithListenersWithoutXRemote(t *testing.T) {
 			t.Fatalf("listener %d missed reply", i)
 		}
 	}
-	if err := p.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	var buf [128]byte
-	if n, _, err := p.ReadFromUDP(buf[:]); err == nil {
-		t.Fatalf("unexpected subscription: %q", buf[:n])
-	}
+	p.noRequest(t)
 }
 
 func TestQueryTimeoutAndRetry(t *testing.T) {
@@ -150,18 +186,75 @@ func TestQueryTimeoutAndRetry(t *testing.T) {
 	}
 }
 
-func TestQueryDuplicateAndDisconnect(t *testing.T) {
-	p := newPeer(t)
-	ch := p.query(t.Context(), "/a")
-	p.request(t)
-	if _, err := p.tr.Query(t.Context(), p.id, "/a"); err == nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("duplicate query = %v", err)
+func TestQuerySharedReply(t *testing.T) {
+	// WithoutXRemote must also win when the interval is given last.
+	p := newPeer(t, WithoutXRemote(), WithXRemoteInterval(time.Millisecond))
+	listener, err := p.tr.Listen(t.Context(), p.id)
+	if err != nil {
+		t.Fatal(err)
 	}
+	first, second, src := p.queryPair(t, t.Context(), "/a")
+	p.respond(t, src, "/a", []byte("first"))
+	p.respond(t, src, "/a", []byte("later"))
+	check := func(args []any) {
+		t.Helper()
+		if len(args) != 1 {
+			t.Fatalf("wrong argument count: %v", args)
+		}
+		blob, ok := args[0].([]byte)
+		if !ok || string(blob) != "first" {
+			t.Fatalf("wrong blob: %v", args)
+		}
+		blob[0], args[0] = '!', nil
+	}
+	for _, result := range []<-chan reply{first, second} {
+		r := <-result
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		check(r.args)
+	}
+	select {
+	case ev := <-listener:
+		check(ev.OSCArgs)
+	case <-time.After(time.Second):
+		t.Fatal("listener missed shared reply")
+	}
+	p.noRequest(t)
+}
+
+func TestQuerySharedCancellation(t *testing.T) {
+	p := newPeer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first, second, src := p.queryPair(t, ctx, "/a")
+	cancel()
+	if r := <-first; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("cancelled first query = %+v", r)
+	}
+	// A third caller can still join the second with a shorter deadline.
+	short, stop := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer stop()
+	if _, err := p.tr.Query(short, p.id, "/a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short query: %v", err)
+	}
+	p.respond(t, src, "/a", int32(7))
+	if r := <-second; r.err != nil || len(r.args) != 1 || r.args[0] != int32(7) {
+		t.Fatalf("remaining query = %+v", r)
+	}
+	p.noRequest(t)
+}
+
+func TestQuerySharedDisconnect(t *testing.T) {
+	p := newPeer(t)
+	first, second, _ := p.queryPair(t, t.Context(), "/a")
 	if err := p.tr.Disconnect(t.Context(), p.id); err != nil {
 		t.Fatal(err)
 	}
-	if r := <-ch; !errors.Is(r.err, net.ErrClosed) {
-		t.Fatalf("disconnected query = %+v", r)
+	for _, ch := range []<-chan reply{first, second} {
+		if r := <-ch; !errors.Is(r.err, net.ErrClosed) {
+			t.Fatalf("disconnected query = %+v", r)
+		}
 	}
 }
 

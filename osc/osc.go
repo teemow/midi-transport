@@ -28,6 +28,7 @@ const defaultXRemoteInterval = 9 * time.Second
 // Transport is the OSC/UDP backend.
 type Transport struct {
 	xremoteEvery time.Duration
+	noXRemote    bool
 
 	mu    sync.Mutex
 	conns map[string]*endpoint // endpoint id -> connected UDP socket
@@ -46,9 +47,10 @@ func WithXRemoteInterval(d time.Duration) Option {
 }
 
 // WithoutXRemote disables both the initial /xremote and renewals in Listen.
+// It takes precedence over WithXRemoteInterval in either order.
 // Query never subscribes, regardless of this option.
 func WithoutXRemote() Option {
-	return func(t *Transport) { t.xremoteEvery = 0 }
+	return func(t *Transport) { t.noXRemote = true }
 }
 
 // New returns an OSC transport.
@@ -95,7 +97,7 @@ func (t *Transport) Connect(ctx context.Context, endpointID string) error {
 	t.conns[endpointID] = &endpoint{
 		UDPConn:   conn,
 		listeners: make(map[chan transport.Event]func() bool),
-		pending:   make(map[string]chan reply),
+		pending:   make(map[string]*pendingQuery),
 	}
 	t.mu.Unlock()
 	return nil
