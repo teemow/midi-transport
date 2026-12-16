@@ -104,7 +104,9 @@ timeout while the peer generation and route revision remain unchanged.
 ID). Match both device and generation when consuming callbacks asynchronously.
 The latest acknowledged state is available in `Status.Hello`. A throttled
 [activity count](midicontrol/testdata/liveKeysActivity.json) belongs only to
-the current session and revision. `firstNoteSample` identifies the first
+the current session and revision. `OnLiveKeysActivity` delivers each accepted
+update before the next switch, so a recorder can capture short-lived routes.
+`firstNoteSample` identifies the first
 emitted note on that route in the brain's render clock. `takeFrame`, when
 available, gives the host transport position while recording.
 
