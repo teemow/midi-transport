@@ -105,10 +105,12 @@ func readCommand(t *testing.T, ctx context.Context, c *websocket.Conn) Command {
 func TestReplacedBrainIsClosed(t *testing.T) {
 	hub := NewHub()
 	var ev events
+	endedGenerations := make(chan uint64, 2)
 	mux := http.NewServeMux()
 	Register(mux, hub, Callbacks{
-		OnConnect:    func(remote string) { ev.add("connect " + remote) },
-		OnDisconnect: func(remote string) { ev.add("disconnect " + remote) },
+		OnConnect:        func(remote string) { ev.add("connect " + remote) },
+		OnDisconnect:     func(remote string) { ev.add("disconnect " + remote) },
+		OnPeerDisconnect: func(_ string, g uint64) { endedGenerations <- g },
 	})
 	wsURL, ended := controlServer(t, mux)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -125,6 +127,9 @@ func TestReplacedBrainIsClosed(t *testing.T) {
 		t.Fatalf("old brain read = %v, want a normal close %q", err, CloseReasonReplaced)
 	}
 	waitEnded(t, ended) // the old brain's read loop
+	if len(endedGenerations) != 1 || <-endedGenerations != 1 {
+		t.Fatal("missing disconnect for replaced generation 1")
+	}
 
 	got := ev.get()
 	if len(got) != 2 || !strings.HasPrefix(got[0], "connect ") || !strings.HasPrefix(got[1], "connect ") {

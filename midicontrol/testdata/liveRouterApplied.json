@@ -1,8 +1,1 @@
-{
-  "type": "liveRouterApplied",
-  "requestId": "r1",
-  "sessionId": "s1",
-  "revision": 1,
-  "target": "piano",
-  "renderSample": 1234
-}
+{"receivedNs":1000000000,"renderNs":1001000000,"renderSample":1234,"requestId":"r1","revision":1,"sentNs":1001500000,"sessionId":"s1","takeFrame":980,"target":"piano","type":"liveRouterApplied","zones":[{"bend":true,"channel":2,"enabled":true,"expression":true,"handoff":"seamless","high":127,"low":0,"modWheel":true,"sustain":true,"target":"piano","transpose":0,"velocity":"linear"}]}

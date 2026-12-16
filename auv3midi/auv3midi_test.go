@@ -116,6 +116,14 @@ func TestSendRoutesToBrain(t *testing.T) {
 	}
 
 	tr := New(hub)
+	// A legacy brain did not advertise poly pressure. The CC below must
+	// still be the first message it receives.
+	if err := tr.Send(ctx, "brain", transport.Event{
+		Kind: transport.MIDIEvent,
+		Data: []byte{0xA2, 60, 64},
+	}); err != nil {
+		t.Fatalf("skipping legacy poly pressure: %v", err)
+	}
 	// A control change on channel 3 (status 0xB2).
 	if err := tr.Send(ctx, "brain", transport.Event{
 		Kind: transport.MIDIEvent,

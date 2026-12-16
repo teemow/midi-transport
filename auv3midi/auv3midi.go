@@ -179,6 +179,9 @@ func (t *Transport) Send(ctx context.Context, endpointID string, ev transport.Ev
 		return nil
 	}
 	err = hub.Send(ctx, cmd)
+	if cmd.Type == midicontrol.TypePolyPressure && errors.Is(err, midicontrol.ErrUnavailable) {
+		return nil // An older brain cannot carry polyphonic aftertouch.
+	}
 	if device != midicontrol.DefaultDevice && errors.Is(err, midicontrol.ErrNoBrain) {
 		return fmt.Errorf("device %q: %w", device, err)
 	}

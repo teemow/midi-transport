@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 const (
@@ -25,7 +26,9 @@ type Hello struct {
 	Features        []string   `json:"features"`
 	MIDIOutputs     []string   `json:"midiOutputs"`
 	MaxFrameBytes   int        `json:"maxFrameBytes"`
-	EventCount      uint64     `json:"eventCount,omitempty"`
+	EventCount      uint64     `json:"eventCount"`
+	FirstNoteSample *int64     `json:"firstNoteSample,omitempty"`
+	TakeFrame       *int64     `json:"takeFrame,omitempty"`
 	SampleRate      float64    `json:"sampleRate"`
 	Revision        uint64     `json:"revision"`
 	SessionID       string     `json:"sessionId"`
@@ -45,18 +48,29 @@ func (h *Hello) clone() *Hello {
 		return nil
 	}
 	out := *h
+	out.FirstNoteSample = cloneSample(h.FirstNoteSample)
+	out.TakeFrame = cloneSample(h.TakeFrame)
 	out.Features = slices.Clone(h.Features)
 	out.MIDIOutputs = slices.Clone(h.MIDIOutputs)
 	out.Zones = slices.Clone(h.Zones)
 	return &out
 }
 
+func cloneSample(sample *int64) *int64 {
+	if sample == nil {
+		return nil
+	}
+	v := *sample
+	return &v
+}
+
 // LiveKeysActivity is a throttled count of keyboard events on a live route.
 type LiveKeysActivity struct {
-	Type       string `json:"type"`
-	SessionID  string `json:"sessionId"`
-	Revision   uint64 `json:"revision"`
-	EventCount uint64 `json:"eventCount"`
+	Type            string `json:"type"`
+	SessionID       string `json:"sessionId"`
+	Revision        uint64 `json:"revision"`
+	EventCount      uint64 `json:"eventCount"`
+	FirstNoteSample *int64 `json:"firstNoteSample,omitempty"`
 }
 
 // LiveTarget is a prepared destination on a distinct 1-based output channel.
@@ -100,14 +114,35 @@ type LiveRouter struct {
 // LiveRouterApplied is a render acknowledgement. A local change has no
 // RequestID. Error, when present, means the peer rejected the request.
 type LiveRouterApplied struct {
-	Type         string     `json:"type"`
-	RequestID    string     `json:"requestId,omitempty"`
-	SessionID    string     `json:"sessionId"`
-	Revision     uint64     `json:"revision"`
-	Target       string     `json:"target"`
-	RenderSample int64      `json:"renderSample"`
-	Error        string     `json:"error,omitempty"`
-	Zones        []LiveZone `json:"zones,omitempty"`
+	Type         string `json:"type"`
+	RequestID    string `json:"requestId,omitempty"`
+	SessionID    string `json:"sessionId"`
+	Revision     uint64 `json:"revision"`
+	Target       string `json:"target"`
+	RenderSample int64  `json:"renderSample"`
+	// TakeFrame is the host's transport position while recording.
+	TakeFrame *int64 `json:"takeFrame,omitempty"`
+	// Peer monotonic timestamps in nanoseconds. Compare only differences.
+	ReceivedNS uint64      `json:"receivedNs,omitempty"`
+	RenderNS   uint64      `json:"renderNs,omitempty"`
+	SentNS     uint64      `json:"sentNs,omitempty"`
+	Error      RouterError `json:"error,omitempty"`
+	Zones      []LiveZone  `json:"zones"`
+}
+
+// Timing splits a round trip into transport (including queueing and codec
+// costs), peer receipt to render, and render to the outgoing reply. Either
+// endpoint may have a different clock origin. Legacy, local or inconsistent
+// timestamps cannot establish the intervals.
+func (a LiveRouterApplied) Timing(elapsed time.Duration) (transport, render, receipt time.Duration, ok bool) {
+	if a.RequestID == "" || a.Error != "" || a.ReceivedNS == 0 ||
+		a.ReceivedNS > a.RenderNS || a.RenderNS > a.SentNS ||
+		elapsed < 0 || a.SentNS-a.ReceivedNS > uint64(elapsed) {
+		return 0, 0, 0, false
+	}
+	render = time.Duration(a.RenderNS - a.ReceivedNS)
+	receipt = time.Duration(a.SentNS - a.RenderNS)
+	return elapsed - render - receipt, render, receipt, true
 }
 
 var (
@@ -119,33 +154,32 @@ var (
 type pendingRoute struct {
 	request LiveRouter
 	result  chan LiveRouterApplied
+	retried bool
 }
 
 // SetLiveRouter waits for a matching render acknowledgement. Give ctx a
 // deadline. A timeout does not imply the brain did not apply the switch.
 // The peer's explicit rejection is returned as both an acknowledgement and
-// an error. RequestID defaults to a fresh ID; supplied IDs must be unique.
+// an error. RequestID defaults to a fresh ID. A caller can retry an identical
+// timed-out request with the same ID while the route revision is unchanged.
 func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterApplied, error) {
 	var ack LiveRouterApplied
 	if req.RequestID == "" {
 		req.RequestID = rand.Text()
 	}
 	req.Type = LiveRouterType
-	if req.SessionID == "" {
-		return ack, errors.New("liveRouter needs a sessionId")
+	if err := req.Validate(); err != nil {
+		return ack, err
 	}
 	if req.Zones == nil {
 		req.Zones = []LiveZone{}
-	}
-	if req.Targets == nil {
-		req.Targets = []LiveTarget{}
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
 		return ack, err
 	}
 	pending := &pendingRoute{request: req, result: make(chan LiveRouterApplied, 1)}
-	p, err := h.enqueue(ctx, data, LiveRouterType, pending)
+	p, err := h.enqueue(ctx, write{data: data}, LiveRouterType, pending)
 	if p == nil {
 		return ack, err
 	}
@@ -156,7 +190,7 @@ func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterAppl
 			// bounded pending set so a late reply still reaches the recorder.
 			if ctx.Err() != nil && p.hello.Revision == req.ExpectedRevision {
 				pending.result = nil
-				pending.request.Targets = nil
+				pending.request.Targets = slices.Clone(req.Targets)
 				pending.request.Zones = slices.Clone(req.Zones)
 			} else {
 				delete(p.pending, req.RequestID)
@@ -174,7 +208,7 @@ func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterAppl
 		return ack, ErrDisconnected
 	case ack = <-pending.result:
 		if ack.Error != "" {
-			return ack, fmt.Errorf("liveRouter rejected: %s", ack.Error)
+			return ack, fmt.Errorf("liveRouter rejected: %w", ack.Error)
 		}
 		return ack, nil
 	}
@@ -196,6 +230,7 @@ func (h *Hub) acknowledge(device string, gen uint64, ack LiveRouterApplied, cb D
 	h.mu.Unlock()
 	if cb.OnLiveRouterApplied != nil {
 		event := ack
+		event.TakeFrame = cloneSample(ack.TakeFrame)
 		event.Zones = slices.Clone(ack.Zones)
 		cb.OnLiveRouterApplied(device, gen, event)
 	}
@@ -212,7 +247,18 @@ func (p *peer) apply(ack *LiveRouterApplied, pending *pendingRoute) bool {
 			return false
 		}
 	} else {
+		// A malformed request may have had a readable request ID only.
+		if pending != nil && ack.Error == ErrInvalidRequest && ack.SessionID == "" {
+			ack.SessionID = pending.request.SessionID
+		}
 		if pending == nil || pending.request.SessionID != ack.SessionID {
+			return false
+		}
+		// A duplicate can arrive before adoption (busy) or after adoption
+		// but before the receipt poll (stale). Neither rejection should
+		// consume the original render receipt.
+		if pending.retried && (ack.Error == ErrBusy || (ack.Error == ErrStaleRevision &&
+			ack.Revision == pending.request.ExpectedRevision+1 && ack.Target == pending.request.Target)) {
 			return false
 		}
 		if ack.Error == "" && (ack.Target != pending.request.Target || ack.Revision != pending.request.ExpectedRevision+1) {
@@ -224,6 +270,8 @@ func (p *peer) apply(ack *LiveRouterApplied, pending *pendingRoute) bool {
 			return false
 		}
 		p.hello.EventCount = 0
+		p.hello.FirstNoteSample = nil
+		p.hello.TakeFrame = cloneSample(ack.TakeFrame)
 		p.hello.Revision = ack.Revision
 		p.hello.Target = ack.Target
 		p.hello.SessionID = ack.SessionID

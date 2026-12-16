@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -82,12 +83,21 @@ type peer struct {
 }
 
 type write struct {
-	ctx    context.Context
-	data   []byte
-	result chan error
+	ctx     context.Context
+	data    []byte
+	result  chan error
+	release bool
 }
 
-const queueDepth = 64
+const (
+	queueDepth = 64
+	// Keep room for releases even under controller floods. Use one FIFO
+	// so a release never passes its own note-on.
+	releaseReserve = 16
+	// coder/websocket closes the connection if Write's context expires.
+	// An individual caller's shorter deadline must never do that.
+	socketWriteTimeout = 5 * time.Second
+)
 
 // NewHub returns an empty hub with no brain connected.
 func NewHub() *Hub { return &Hub{} }
@@ -111,7 +121,7 @@ func (h *Hub) Connect(remote string, conn *websocket.Conn) uint64 {
 	p := &peer{
 		conn: conn, remote: remote, connectedAt: time.Now(),
 		pending: make(map[string]*pendingRoute),
-		queue:   make(chan write, queueDepth), done: make(chan struct{}),
+		queue:   make(chan write, queueDepth+releaseReserve), done: make(chan struct{}),
 	}
 	h.generation++
 	gen := h.generation
@@ -168,33 +178,68 @@ func (h *Hub) Send(ctx context.Context, cmd Command) error {
 	return h.SendJSON(ctx, cmd)
 }
 
-// SendJSON queues one frame and waits for the write. A full queue returns
-// ErrQueueFull immediately. A canceled queued frame is skipped by the writer.
+// release reports whether dropping this command could strand a voice.
+func (cmd Command) release() bool {
+	switch cmd.Type {
+	case "noteOff":
+		return true
+	case "noteOn":
+		return cmd.Velocity == 0
+	case "cc":
+		return cmd.Controller == 120 || cmd.Controller == 121 || cmd.Controller == 123 ||
+			(cmd.Controller == 64 && cmd.Value < 64)
+	}
+	return false
+}
+
+// SendJSON queues one frame and waits for the write. MIDI releases wait for
+// space until ctx expires and, once accepted, survive caller cancellation.
+// Other frames fail fast on saturation and are skipped if canceled in queue.
 func (h *Hub) SendJSON(ctx context.Context, frame any) error {
 	data, err := json.Marshal(frame)
 	if err != nil {
 		return err
 	}
 	var feature string
-	if cmd, ok := frame.(Command); ok && cmd.Type == TypePolyPressure {
+	cmd, _ := frame.(Command)
+	if ptr, ok := frame.(*Command); ok && ptr != nil {
+		cmd = *ptr
+	}
+	if cmd.Type == TypePolyPressure {
 		feature = cmd.Type
 	}
-	_, err = h.enqueue(ctx, data, feature, nil)
+	_, err = h.enqueue(ctx, write{data: data, release: cmd.release()}, feature, nil)
 	return err
 }
 
 // enqueue registers the reply and submits the write on the same connection.
 // Reconnecting between these steps must never forward a stale command.
-func (h *Hub) enqueue(ctx context.Context, data []byte, feature string, route *pendingRoute) (*peer, error) {
+func (h *Hub) enqueue(ctx context.Context, w write, feature string, route *pendingRoute) (*peer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	w := write{ctx, data, make(chan error, 1)}
+	w.ctx, w.result = ctx, make(chan error, 1)
 	h.mu.Lock()
-	p, err := h.submit(w, feature, route)
-	h.mu.Unlock()
-	if err != nil {
-		return nil, err
+	p := h.peer
+	if p == nil {
+		h.mu.Unlock()
+		return nil, ErrNoBrain
+	}
+	if w.release {
+		h.mu.Unlock()
+		select {
+		case p.queue <- w:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.done:
+			return nil, ErrDisconnected
+		}
+	} else {
+		err := h.submit(p, w, feature, route)
+		h.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -207,26 +252,28 @@ func (h *Hub) enqueue(ctx context.Context, data []byte, feature string, route *p
 }
 
 // submit runs under h.mu. The writer never waits for space here.
-func (h *Hub) submit(w write, feature string, route *pendingRoute) (*peer, error) {
-	p := h.peer
-	if p == nil {
-		return nil, ErrNoBrain
-	}
+func (h *Hub) submit(p *peer, w write, feature string, route *pendingRoute) error {
 	if feature != "" && !p.hello.Supports(feature) {
-		return nil, fmt.Errorf("%w: %s", ErrUnavailable, feature)
-	}
-	if p.hello != nil && len(w.data) > p.hello.MaxFrameBytes {
-		return nil, fmt.Errorf("frame of %d bytes exceeds peer's limit of %d", len(w.data), p.hello.MaxFrameBytes)
+		return fmt.Errorf("%w: %s (%w)", ErrUnavailable, feature, ErrUnsupportedFeature)
 	}
 	if route != nil {
+		if len(w.data) > p.hello.MaxFrameBytes {
+			return fmt.Errorf("liveRouter frame of %d bytes exceeds peer's limit of %d", len(w.data), p.hello.MaxFrameBytes)
+		}
 		req := route.request
 		if req.Generation != 0 && req.Generation != h.generation {
-			return nil, ErrDisconnected
+			return ErrDisconnected
 		}
-		if p.pending[req.RequestID] != nil {
-			return nil, fmt.Errorf("duplicate liveRouter request %q", req.RequestID)
-		}
-		if len(p.pending) >= queueDepth {
+		if old := p.pending[req.RequestID]; old != nil {
+			// Late replies can satisfy the retry only when every field matches.
+			prev := old.request
+			if old.result != nil || prev.SessionID != req.SessionID || prev.ExpectedRevision != req.ExpectedRevision ||
+				prev.InputChannel != req.InputChannel || prev.Target != req.Target ||
+				!slices.Equal(prev.Targets, req.Targets) || !slices.Equal(prev.Zones, req.Zones) {
+				return fmt.Errorf("duplicate liveRouter request %q", req.RequestID)
+			}
+			route.retried = true
+		} else if len(p.pending) >= queueDepth {
 			// Evict a timed-out request before refusing a new one.
 			for id, waiting := range p.pending {
 				if waiting.result == nil {
@@ -234,19 +281,22 @@ func (h *Hub) submit(w write, feature string, route *pendingRoute) (*peer, error
 					break
 				}
 			}
+			if len(p.pending) >= queueDepth {
+				return ErrQueueFull
+			}
 		}
-		if len(p.pending) >= queueDepth {
-			return nil, ErrQueueFull
-		}
+	}
+	if len(p.queue) >= queueDepth {
+		return ErrQueueFull
 	}
 	select {
 	case p.queue <- w:
 		if route != nil {
 			p.pending[route.request.RequestID] = route
 		}
-		return p, nil
+		return nil
 	default:
-		return nil, ErrQueueFull
+		return ErrQueueFull
 	}
 }
 
@@ -256,7 +306,7 @@ func (h *Hub) writer(p *peer) {
 		case <-p.done:
 			return
 		case w := <-p.queue:
-			if w.ctx.Err() != nil {
+			if !w.release && w.ctx.Err() != nil {
 				continue
 			}
 			select {
@@ -264,7 +314,9 @@ func (h *Hub) writer(p *peer) {
 				return
 			default:
 			}
-			err := p.conn.Write(w.ctx, websocket.MessageText, w.data)
+			ctx, cancel := context.WithTimeout(context.Background(), socketWriteTimeout)
+			err := p.conn.Write(ctx, websocket.MessageText, w.data)
+			cancel()
 			h.mu.Lock()
 			if h.peer != p {
 				h.mu.Unlock()

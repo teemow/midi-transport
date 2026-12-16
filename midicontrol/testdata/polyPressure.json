@@ -1,9 +1,1 @@
-{
-  "type": "polyPressure",
-  "channel": 3,
-  "note": 60,
-  "velocity": 0,
-  "controller": 0,
-  "value": 64,
-  "program": 0
-}
+{"channel":3,"controller":0,"note":60,"program":0,"type":"polyPressure","value":64,"velocity":0}
