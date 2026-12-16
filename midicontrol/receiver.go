@@ -36,7 +36,8 @@ type Callbacks struct {
 	// frame (the brain's switcher row was tapped).
 	OnSessionSwitch func(program int)
 	// Generation-aware alternatives for consumers that need to correlate
-	// events with a particular connection.
+	// events with a particular connection. OnPeerDisconnect fires for
+	// every ended generation, including replaced connections.
 	OnPeerConnect       func(remote string, generation uint64)
 	OnPeerDisconnect    func(remote string, generation uint64)
 	OnPeerSessionSwitch func(generation uint64, program int)
@@ -161,6 +162,9 @@ func handleControl(hubOf func(*http.Request) (string, *Hub), cb DeviceCallbacks)
 		defer func() {
 			current := hub.Disconnect(c)
 			_ = c.CloseNow()
+			if cb.OnPeerDisconnect != nil {
+				cb.OnPeerDisconnect(device, remote, generation)
+			}
 			// A connection a newer brain replaced was closed by Connect: its
 			// read error is expected, and the device still has a brain.
 			if !current {
@@ -174,9 +178,6 @@ func handleControl(hubOf func(*http.Request) (string, *Hub), cb DeviceCallbacks)
 			log.Printf("midi-control disconnected from %s", peer)
 			if cb.OnDisconnect != nil {
 				cb.OnDisconnect(device, remote)
-			}
-			if cb.OnPeerDisconnect != nil {
-				cb.OnPeerDisconnect(device, remote, generation)
 			}
 		}()
 
@@ -202,12 +203,19 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		RenderSample *int64 `json:"renderSample"`
 	}
 	if json.Unmarshal(data, &frame) != nil {
+		if first {
+			log.Printf("midi-control generation %d: malformed first frame, features unavailable", gen)
+		}
 		return
 	}
 	switch frame.Type {
 	case HelloType:
 		var hello Hello
-		if !first || json.Unmarshal(data, &hello) != nil || hello.ProtocolVersion < 1 || hello.MaxFrameBytes <= 0 || hello.SampleRate <= 0 {
+		if !first {
+			return
+		}
+		if json.Unmarshal(data, &hello) != nil || hello.ProtocolVersion < 1 || hello.MaxFrameBytes <= 0 || hello.SampleRate <= 0 {
+			log.Printf("midi-control generation %d: invalid hello, features unavailable", gen)
 			return
 		}
 		h.mu.Lock()
@@ -222,7 +230,7 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		}
 	case LiveRouterAppliedType:
 		var ack LiveRouterApplied
-		if json.Unmarshal(data, &ack) != nil || ack.SessionID == "" || (ack.Error == "" && frame.RenderSample == nil) {
+		if json.Unmarshal(data, &ack) != nil || (ack.Error == "" && (ack.SessionID == "" || frame.RenderSample == nil)) {
 			return
 		}
 		h.acknowledge(device, gen, ack, cb)
@@ -235,8 +243,11 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		defer h.mu.Unlock()
 		if h.peer != nil && h.generation == gen {
 			hello := h.peer.hello
-			if hello.Supports(LiveRouterType) && hello.SessionID == a.SessionID && hello.Revision == a.Revision && hello.EventCount < a.EventCount {
+			if hello.Supports(LiveRouterType) && hello.SessionID == a.SessionID && hello.Revision == a.Revision && hello.EventCount <= a.EventCount {
 				hello.EventCount = a.EventCount
+				if hello.FirstNoteSample == nil {
+					hello.FirstNoteSample = a.FirstNoteSample
+				}
 			}
 		}
 	case SessionSwitchType:

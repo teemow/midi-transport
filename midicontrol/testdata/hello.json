@@ -1,12 +1,1 @@
-{
-  "type": "hello",
-  "protocolVersion": 1,
-  "features": ["liveRouter", "polyPressure"],
-  "midiOutputs": ["ProbeMidiBrain", "LiveKeys"],
-  "maxFrameBytes": 65536,
-  "sampleRate": 48000,
-  "revision": 0,
-  "target": "",
-  "sessionId": "",
-  "zones": []
-}
+{"eventCount":0,"features":["liveRouter","polyPressure"],"maxFrameBytes":65536,"midiOutputs":["ProbeMidiBrain","LiveKeys"],"protocolVersion":1,"revision":0,"sampleRate":48000,"sessionId":"","target":"","type":"hello","zones":[]}

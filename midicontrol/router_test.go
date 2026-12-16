@@ -1,6 +1,7 @@
 package midicontrol
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,9 +31,18 @@ func fixture[T any](t *testing.T, name string) T {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var before, after any
-	if json.Unmarshal(data, &before) != nil || json.Unmarshal(encoded, &after) != nil || !reflect.DeepEqual(before, after) {
-		t.Fatalf("wire contract changed for %s: %s", name, encoded)
+	// Swift and Go encode keys in different orders. Sort the typed
+	// round-trip, then require a byte-identical compact fixture, newline
+	// included. UseNumber preserves large peer timestamps and revisions.
+	var fields map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&fields); err != nil {
+		t.Fatal(err)
+	}
+	sorted, err := json.Marshal(fields)
+	if err != nil || !bytes.Equal(data, append(sorted, '\n')) {
+		t.Fatalf("wire contract changed for %s: %s (%v)", name, sorted, err)
 	}
 	return out
 }
@@ -103,8 +113,17 @@ func TestLiveRouter(t *testing.T) {
 	if !hub.Status().Hello.Supports(LiveRouterType) {
 		t.Fatal("status shared the peer's features")
 	}
-	if err := hub.SendJSON(t.Context(), strings.Repeat("x", st.Hello.MaxFrameBytes)); err == nil {
-		t.Fatal("ignored peer's advertised byte limit")
+	large := fixture[LiveRouter](t, "liveRouter")
+	large.Targets[0].Name = strings.Repeat("x", st.Hello.MaxFrameBytes)
+	if _, err := hub.SetLiveRouter(t.Context(), large); err == nil {
+		t.Fatal("ignored peer's advertised route byte limit")
+	}
+	c.SetReadLimit(2 * int64(st.Hello.MaxFrameBytes))
+	if err := hub.SendJSON(t.Context(), map[string]string{"type": "surface", "name": large.Targets[0].Name}); err != nil {
+		t.Fatalf("manifest limited by route byte limit: %v", err)
+	}
+	if _, data, err := c.Read(t.Context()); err != nil || len(data) <= st.Hello.MaxFrameBytes {
+		t.Fatalf("manifest read: %d bytes, %v", len(data), err)
 	}
 	pressure := fixture[Command](t, "polyPressure")
 	if err := hub.Send(t.Context(), pressure); err != nil {
@@ -135,7 +154,6 @@ func TestLiveRouter(t *testing.T) {
 		writeFrame(t, c, bad)
 	}
 	writeFrame(t, c, ack)
-	ack.Zones = req.Zones // normalized from the request on receipt
 	if got := <-result; got.err != nil || !reflect.DeepEqual(got.ack, ack) {
 		t.Fatalf("switch %+v", got)
 	}
@@ -151,7 +169,7 @@ func TestLiveRouter(t *testing.T) {
 	result = request(t, ctx, hub, c, req)
 	failure := fixture[LiveRouterApplied](t, "staleRevision")
 	writeFrame(t, c, failure)
-	if got := <-result; got.err == nil || !reflect.DeepEqual(got.ack, failure) {
+	if got := <-result; !errors.Is(got.err, ErrStaleRevision) || !reflect.DeepEqual(got.ack, failure) {
 		t.Fatalf("failure %+v", got)
 	}
 	if len(events) != 1 || (<-events).Error != "staleRevision" {
@@ -173,6 +191,15 @@ func TestLiveRouter(t *testing.T) {
 	activity.EventCount++
 	writeFrame(t, c, activity)
 	waitFor(t, "MIDI activity", func() bool { return hub.Status().Hello.EventCount == 123 })
+	activityState := hub.Status().Hello
+	if activityState.FirstNoteSample == nil || *activityState.FirstNoteSample != 1800 ||
+		activityState.TakeFrame == nil || *activityState.TakeFrame != 980 {
+		t.Fatalf("missing route timing %+v", activityState)
+	}
+	*activityState.FirstNoteSample, *activityState.TakeFrame = 0, 0
+	if *hub.Status().Hello.FirstNoteSample != 1800 || *hub.Status().Hello.TakeFrame != 980 {
+		t.Fatal("status shared the peer's timing fields")
+	}
 	select {
 	case got := <-events:
 		if !reflect.DeepEqual(got, ack) || hub.Status().Hello.Target != "synth" {
@@ -207,7 +234,7 @@ func TestLegacyPeer(t *testing.T) {
 	if hub.Status().Hello != nil {
 		t.Fatal("accepted late hello")
 	}
-	if _, err := hub.SetLiveRouter(ctx, fixture[LiveRouter](t, "liveRouter")); !errors.Is(err, ErrUnavailable) {
+	if _, err := hub.SetLiveRouter(ctx, fixture[LiveRouter](t, "liveRouter")); !errors.Is(err, ErrUnavailable) || !errors.Is(err, ErrUnsupportedFeature) {
 		t.Fatal(err)
 	}
 	if err := hub.Send(ctx, fixture[Command](t, "polyPressure")); !errors.Is(err, ErrUnavailable) {
@@ -241,6 +268,7 @@ func TestRouterTimeoutAndReplacement(t *testing.T) {
 		t.Fatalf("timeout %+v", got)
 	}
 	ack := fixture[LiveRouterApplied](t, "liveRouterApplied")
+	ack.Zones = nil // an older responder omitted these, reconstruct from the request
 	writeFrame(t, old, ack)
 	waitFor(t, "late acknowledgement", func() bool { return len(ev.get()) == 1 })
 	if hello := a.Status().Hello; hello.Revision != 1 || !reflect.DeepEqual(hello.Zones, req.Zones) {
@@ -304,60 +332,97 @@ func TestWriterBounded(t *testing.T) {
 	}
 }
 
-// Exercise a real TCP WebSocket while CC commands share the same writer.
-// This measures transport alone. The peer does not wait for a render block.
-func TestLiveRouterTiming(t *testing.T) {
+func TestLiveRouterValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify func(*LiveRouter)
+		want   RouterError
+	}{
+		{"threefoot", func(r *LiveRouter) { r.InputChannel = 14 }, ErrAmbiguousSource},
+		{"channel", func(r *LiveRouter) { r.InputChannel = 17 }, ErrAmbiguousSource},
+		{"duplicate", func(r *LiveRouter) { r.Targets[0].Channel = 3 }, ErrWrongRoster},
+		{"channel zero", func(r *LiveRouter) { r.Targets[0].Channel = 0 }, ErrWrongRoster},
+		{"count", func(r *LiveRouter) { r.Zones = make([]LiveZone, 9) }, ErrTooManyZones},
+		{"range", func(r *LiveRouter) { r.Zones[0].Low = 128 }, ErrInvalidZone},
+		{"curve", func(r *LiveRouter) { r.Zones[0].Velocity = "wrong" }, ErrInvalidZone},
+		{"mode", func(r *LiveRouter) { r.Zones[0].Handoff = "wrong" }, ErrInvalidZone},
+		{"target", func(r *LiveRouter) { r.Target = "synth" }, ErrInvalidTarget},
+		{"zone", func(r *LiveRouter) { r.Zones[0].Channel = 3 }, ErrInvalidZone},
+		{"filters", func(r *LiveRouter) {
+			r.Zones = append(r.Zones, r.Zones[0])
+			r.Zones[1].Bend = false
+		}, ErrConflictingFilters},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := fixture[LiveRouter](t, "liveRouter")
+			tc.modify(&r)
+			if _, err := NewHub().SetLiveRouter(t.Context(), r); !errors.Is(err, tc.want) {
+				t.Fatalf("SetLiveRouter: %v, want %v", err, tc.want)
+			}
+		})
+	}
+	r := fixture[LiveRouter](t, "liveRouter")
+	r.Target, r.Zones, r.InputChannel = "", nil, 1
+	if err := r.Validate(); err != nil {
+		t.Fatalf("release on channel 1: %v", err)
+	}
+}
+
+func TestLiveRouterRetryAndReconnect(t *testing.T) {
 	h := NewHub()
 	mux := http.NewServeMux()
 	Register(mux, h, Callbacks{})
-	url, _ := controlServer(t, mux)
-	c := liveBrain(t, h, url, "")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	url, ended := controlServer(t, mux)
+	old := liveBrain(t, h, url, "")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	const n = 128
-	peerDone := make(chan error, 1)
-	go func() {
-		for i := 0; i < n*5; i++ {
-			var frame LiveRouter
-			if err := wsjson.Read(ctx, c, &frame); err != nil {
-				peerDone <- err
-				return
-			}
-			if frame.Type != LiveRouterType {
-				continue
-			}
-			ack := LiveRouterApplied{Type: LiveRouterAppliedType, SessionID: frame.SessionID, RequestID: frame.RequestID, Target: frame.Target, Revision: frame.ExpectedRevision + 1}
-			if err := wsjson.Write(ctx, c, ack); err != nil {
-				peerDone <- err
-				return
-			}
-		}
-		peerDone <- nil
-	}()
 	req := fixture[LiveRouter](t, "liveRouter")
-	req.RequestID = ""
-	durations := make([]time.Duration, n)
-	for i := range durations {
-		sent := make(chan error, 4)
-		for j := range 4 {
-			go func() { sent <- h.Send(ctx, Command{Type: "cc", Channel: 1, Controller: 7, Value: j}) }()
-		}
-		start := time.Now()
-		ack, err := h.SetLiveRouter(ctx, req)
-		durations[i] = time.Since(start)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.ExpectedRevision = ack.Revision
-		for range 4 {
-			if err := <-sent; err != nil {
-				t.Fatal(err)
-			}
-		}
+	req.Generation = h.Status().Generation
+	first, stop := context.WithCancel(ctx)
+	result := request(t, first, h, old, req)
+	stop()
+	if got := <-result; !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("canceled: %+v", got)
 	}
-	if err := <-peerDone; err != nil {
-		t.Fatal(err)
+	req.Zones[0].Transpose = 1
+	if _, err := h.SetLiveRouter(ctx, req); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("reused ID with different zones: %v", err)
 	}
-	slices.Sort(durations)
-	t.Logf("%d route acknowledgements with %d CC frames: median %v, p95 %v, worst %v", n, 4*n, (durations[n/2-1]+durations[n/2])/2, durations[(95*n+99)/100-1], durations[n-1])
+	req.Zones[0].Transpose = 0
+	retry := request(t, ctx, h, old, req)
+	ack := fixture[LiveRouterApplied](t, "liveRouterApplied")
+	ack.Error = ErrBusy
+	writeFrame(t, old, ack)
+	ack.Error = ErrStaleRevision
+	writeFrame(t, old, ack)
+	ack.Error = ""
+	writeFrame(t, old, ack)
+	if got := <-retry; got.err != nil || got.ack.Revision != 1 {
+		t.Fatalf("retry: %+v", got)
+	}
+
+	req.ExpectedRevision = 1
+	req.RequestID = "next"
+	disconnected := request(t, ctx, h, old, req)
+	_ = old.Close(websocket.StatusNormalClosure, "done")
+	waitEnded(t, ended)
+	if got := <-disconnected; !errors.Is(got.err, ErrDisconnected) || h.Status().Hello != nil {
+		t.Fatalf("disconnect: %+v, status %+v", got, h.Status())
+	}
+	c := liveBrain(t, h, url, "")
+	if h.Status().Generation != 2 || h.Status().Hello.Revision != 0 {
+		t.Fatalf("new connection: %+v", h.Status())
+	}
+	req.Generation, req.ExpectedRevision = 2, 0
+	result = request(t, ctx, h, c, req)
+	writeFrame(t, c, LiveRouterApplied{Type: LiveRouterAppliedType, RequestID: req.RequestID, Error: ErrInvalidRequest})
+	if got := <-result; !errors.Is(got.err, ErrInvalidRequest) || got.ack.SessionID != req.SessionID {
+		t.Fatalf("invalid request: %+v", got)
+	}
+	req.RequestID = ack.RequestID
+	result = request(t, ctx, h, c, req)
+	writeFrame(t, c, ack)
+	if got := <-result; got.err != nil || got.ack.Revision != 1 {
+		t.Fatalf("reconnected: %+v", got)
+	}
 }
