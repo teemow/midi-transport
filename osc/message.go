@@ -21,8 +21,8 @@ import (
 // docs/research/x32.md): a bare address query echoes the wire value, and
 // /xremote makes the console mirror every parameter change back to us.
 
-// encodeMessage marshals an OSC address + argument list into one packet.
-func encodeMessage(addr string, args []any) ([]byte, error) {
+// EncodeMessage marshals an OSC address + argument list into one packet.
+func EncodeMessage(addr string, args []any) ([]byte, error) {
 	if addr == "" || addr[0] != '/' {
 		return nil, fmt.Errorf("osc: address %q must start with '/'", addr)
 	}
@@ -76,9 +76,9 @@ func encodeMessage(addr string, args []any) ([]byte, error) {
 	return out, nil
 }
 
-// decodePacket parses one received UDP packet into zero or more messages,
+// DecodePacket parses one received UDP packet into zero or more messages,
 // transparently flattening bundles. Each returned message is (address, args).
-func decodePacket(b []byte) ([]decodedMessage, error) {
+func DecodePacket(b []byte) ([]Message, error) {
 	if len(b) >= 8 && string(b[:8]) == "#bundle\x00" {
 		return decodeBundle(b)
 	}
@@ -86,28 +86,30 @@ func decodePacket(b []byte) ([]decodedMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []decodedMessage{m}, nil
+	return []Message{m}, nil
 }
 
-type decodedMessage struct {
-	addr string
-	args []any
+// Message is a decoded OSC address and its arguments in wire order.
+// Integer and floating-point values are int32 and float32 respectively.
+type Message struct {
+	Addr string
+	Args []any
 }
 
-func decodeBundle(b []byte) ([]decodedMessage, error) {
+func decodeBundle(b []byte) ([]Message, error) {
 	// Skip "#bundle\0" (8) + timetag (8).
 	if len(b) < 16 {
 		return nil, fmt.Errorf("osc: bundle too short")
 	}
 	rest := b[16:]
-	var out []decodedMessage
+	var out []Message
 	for len(rest) >= 4 {
 		size := int(binary.BigEndian.Uint32(rest))
 		rest = rest[4:]
 		if size < 0 || size > len(rest) {
 			return nil, fmt.Errorf("osc: bundle element size %d exceeds %d remaining", size, len(rest))
 		}
-		elems, err := decodePacket(rest[:size])
+		elems, err := DecodePacket(rest[:size])
 		if err != nil {
 			return nil, err
 		}
@@ -117,12 +119,12 @@ func decodeBundle(b []byte) ([]decodedMessage, error) {
 	return out, nil
 }
 
-func decodeMessage(b []byte) (decodedMessage, error) {
+func decodeMessage(b []byte) (Message, error) {
 	addr, rest, ok := readString(b)
 	if !ok {
-		return decodedMessage{}, fmt.Errorf("osc: truncated address")
+		return Message{}, fmt.Errorf("osc: truncated address")
 	}
-	m := decodedMessage{addr: addr}
+	m := Message{Addr: addr}
 	// A type-tag string is conventional but some senders omit it for a bare
 	// address (no args). Tolerate that.
 	if len(rest) == 0 {
@@ -130,40 +132,40 @@ func decodeMessage(b []byte) (decodedMessage, error) {
 	}
 	tags, rest, ok := readString(rest)
 	if !ok || len(tags) == 0 || tags[0] != ',' {
-		return decodedMessage{}, fmt.Errorf("osc: missing type-tag string for %q", addr)
+		return Message{}, fmt.Errorf("osc: missing type-tag string for %q", addr)
 	}
 	for _, tag := range tags[1:] {
 		switch tag {
 		case 'i':
 			if len(rest) < 4 {
-				return decodedMessage{}, fmt.Errorf("osc: truncated int32 arg in %q", addr)
+				return Message{}, fmt.Errorf("osc: truncated int32 arg in %q", addr)
 			}
-			m.args = append(m.args, int32(binary.BigEndian.Uint32(rest)))
+			m.Args = append(m.Args, int32(binary.BigEndian.Uint32(rest)))
 			rest = rest[4:]
 		case 'f':
 			if len(rest) < 4 {
-				return decodedMessage{}, fmt.Errorf("osc: truncated float32 arg in %q", addr)
+				return Message{}, fmt.Errorf("osc: truncated float32 arg in %q", addr)
 			}
-			m.args = append(m.args, math.Float32frombits(binary.BigEndian.Uint32(rest)))
+			m.Args = append(m.Args, math.Float32frombits(binary.BigEndian.Uint32(rest)))
 			rest = rest[4:]
 		case 's':
 			s, r, ok := readString(rest)
 			if !ok {
-				return decodedMessage{}, fmt.Errorf("osc: truncated string arg in %q", addr)
+				return Message{}, fmt.Errorf("osc: truncated string arg in %q", addr)
 			}
-			m.args = append(m.args, s)
+			m.Args = append(m.Args, s)
 			rest = r
 		case 'b':
 			if len(rest) < 4 {
-				return decodedMessage{}, fmt.Errorf("osc: truncated blob size in %q", addr)
+				return Message{}, fmt.Errorf("osc: truncated blob size in %q", addr)
 			}
 			n := int(binary.BigEndian.Uint32(rest))
 			rest = rest[4:]
 			if n < 0 || n > len(rest) {
-				return decodedMessage{}, fmt.Errorf("osc: blob size %d exceeds payload in %q", n, addr)
+				return Message{}, fmt.Errorf("osc: blob size %d exceeds payload in %q", n, addr)
 			}
 			blob := append([]byte(nil), rest[:n]...)
-			m.args = append(m.args, blob)
+			m.Args = append(m.Args, blob)
 			// Advance past the padded blob, but never beyond the buffer: a
 			// blob that ends the packet without 4-byte padding makes pad4(n) >
 			// len(rest), which would panic on the slice.
@@ -173,13 +175,13 @@ func decodeMessage(b []byte) (decodedMessage, error) {
 			}
 			rest = rest[adv:]
 		case 'T':
-			m.args = append(m.args, true)
+			m.Args = append(m.Args, true)
 		case 'F':
-			m.args = append(m.args, false)
+			m.Args = append(m.Args, false)
 		case 'N':
-			m.args = append(m.args, nil)
+			m.Args = append(m.Args, nil)
 		case 'I':
-			m.args = append(m.args, float32(math.Inf(1)))
+			m.Args = append(m.Args, float32(math.Inf(1)))
 		default:
 			// Unknown tag: its data length is unknown, so stop here rather
 			// than risk misaligning the rest of the arguments.
