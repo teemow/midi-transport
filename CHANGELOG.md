@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### MIDI control
+
+- Peers can announce their features, play polyphonic pressure and acknowledge
+  live keyboard route changes. Match typed `RouterError` rejections using
+  `errors.Is`. Callbacks include the connection generation, and
+  `OnPeerDisconnect` also fires when a newer connection replaces the peer.
+- Each peer now has a bounded writer queue. `ErrQueueFull` rejects ordinary
+  commands when full. Releases have reserved space, try a free slot even
+  after cancellation and stay queued once accepted.
+- A context error from `Send` or `SendJSON` leaves delivery uncertain because
+  the socket write has its own deadline. Release notes even after a failed
+  note-on unless `ErrNoBrain`, `ErrQueueFull` or `ErrUnavailable` confirms
+  rejection. Failed socket writes now match `ErrDisconnected`.
+
 ### OSC
 
 - Use `Query` to read an address without subscribing to desk changes.

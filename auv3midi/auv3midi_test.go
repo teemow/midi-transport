@@ -43,7 +43,6 @@ func TestSendSkipsUnsendable(t *testing.T) {
 	tr := New(midicontrol.NewHub())
 	cases := []transport.Event{
 		{Kind: transport.OSCEvent, OSCAddr: "/foo"},
-		{Kind: transport.MIDIEvent, Data: []byte{0xA0, 60, 64}},                       // poly aftertouch
 		{Kind: transport.MIDIEvent, Data: []byte{0xF0, 0x7F, 0x7F, 0x06, 0x02, 0xF7}}, // SysEx
 		{Kind: transport.MIDIEvent, Data: nil},                                        // empty
 	}
@@ -52,9 +51,9 @@ func TestSendSkipsUnsendable(t *testing.T) {
 			t.Fatalf("Send(%v) = %v, want nil (skipped)", ev, err)
 		}
 	}
-	// Pitch bend and channel pressure are the brain's to send: with none
+	// Pitch bend and pressure are the brain's to send: with none
 	// connected they report it rather than vanish.
-	for _, data := range [][]byte{{0xE0, 0, 64}, {0xD0, 64}} {
+	for _, data := range [][]byte{{0xE0, 0, 64}, {0xD0, 64}, {0xA0, 60, 64}} {
 		if err := tr.Send(context.Background(), "brain", transport.Event{Kind: transport.MIDIEvent, Data: data}); err != midicontrol.ErrNoBrain {
 			t.Fatalf("Send(% X) with no brain = %v, want ErrNoBrain", data, err)
 		}
@@ -117,6 +116,14 @@ func TestSendRoutesToBrain(t *testing.T) {
 	}
 
 	tr := New(hub)
+	// A legacy brain did not advertise poly pressure. The CC below must
+	// still be the first message it receives.
+	if err := tr.Send(ctx, "brain", transport.Event{
+		Kind: transport.MIDIEvent,
+		Data: []byte{0xA2, 60, 64},
+	}); err != nil {
+		t.Fatalf("skipping legacy poly pressure: %v", err)
+	}
 	// A control change on channel 3 (status 0xB2).
 	if err := tr.Send(ctx, "brain", transport.Event{
 		Kind: transport.MIDIEvent,
