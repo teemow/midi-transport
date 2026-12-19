@@ -113,3 +113,54 @@ func TestReleaseWaitsForRoom(t *testing.T) {
 		t.Fatalf("full release reserve should wait for caller deadline: %v", err)
 	}
 }
+
+func TestReleaseAfterCancellation(t *testing.T) {
+	h := NewHub()
+	mux := http.NewServeMux()
+	Register(mux, h, Callbacks{})
+	url, _ := controlServer(t, mux)
+	c := liveBrain(t, h, url, "")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	expired, stop := context.WithCancel(ctx)
+	stop()
+	for _, cmd := range []Command{
+		{Type: "noteOn", Channel: 1, Note: 62, Velocity: 90},
+		{Type: "cc", Channel: 1, Controller: 66, Value: 64},
+		{Type: TypePitchBend, Channel: 1, Value: PitchBendCentre + 1},
+		{Type: TypeChannelPressure, Channel: 1, Value: 1},
+	} {
+		if err := h.Send(expired, cmd); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled ordinary command %+v: %v", cmd, err)
+		}
+	}
+	for _, cmd := range []Command{
+		{Type: "noteOff", Channel: 1, Note: 61},
+		{Type: "cc", Channel: 1, Controller: 66, Value: 63},
+		{Type: TypePitchBend, Channel: 1, Value: PitchBendCentre},
+		{Type: TypeChannelPressure, Channel: 1, Value: 0},
+	} {
+		if err := h.Send(expired, cmd); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("cleanup %+v: %v", cmd, err)
+		}
+		if got := readCommand(t, ctx, c); got != cmd {
+			t.Fatalf("cleanup %+v, want %+v", got, cmd)
+		}
+	}
+}
+
+func TestDeadSocketWriteIsDisconnected(t *testing.T) {
+	mux := http.NewServeMux()
+	Register(mux, NewHub(), Callbacks{})
+	url, _ := controlServer(t, mux)
+	c := dialBrain(t, t.Context(), url, "")
+	_ = c.CloseNow()
+	// Use a hub without a read loop so the write, rather than a racing
+	// deferred disconnect, is guaranteed to report the dead socket.
+	h := NewHub()
+	h.Connect("closed", c)
+	defer h.Disconnect(c)
+	if err := h.Send(t.Context(), Command{Type: "noteOff"}); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("dead socket: %v", err)
+	}
+}

@@ -79,11 +79,18 @@ MIDI. The peer's `maxFrameBytes` applies to route requests.
 
 Each writer has one FIFO with 64 ordinary slots and another 16 reserved for
 releases. Ordinary commands can fail with `ErrQueueFull`. Note-offs, zero
-velocity note-ons, sustain releases and CC 120/121/123 wait for space until
-the caller's deadline. Once admitted they stay queued even if the caller
-times out. An in-progress socket write has its own five-second timeout.
-Replacement wakes pending callers with `ErrDisconnected` and discards the old
-connection's queue.
+velocity note-ons, sustain and sostenuto releases, CC 120/121/123, pitch
+bend to centre and channel pressure to zero wait for space until the caller's
+deadline. Even with an expired context a release tries to take a free slot.
+Once admitted, releases stay queued even if the caller times out.
+
+**A context error from `Send` or `SendJSON` leaves delivery uncertain.** An
+in-progress socket write has its own five-second timeout and can still
+complete after the caller returns. Pair a note-on with a release even on
+error unless `ErrNoBrain`, `ErrQueueFull` or `ErrUnavailable` confirms rejection
+before admission. A failed write or replacement reports `ErrDisconnected`.
+The old queue is discarded, so the receiving peer must release its held notes
+when the connection ends.
 
 Use `Hub.SetLiveRouter` with a deadline, the observed generation and revision,
 and the prepared session's [roster and zones](midicontrol/testdata/liveRouter.json).
@@ -99,6 +106,8 @@ returns the reply and a wrapped `RouterError` matched with `errors.Is`. On
 timeout the result is unknown. Late replies can still advance the route.
 Read status before retrying. An identical request can reuse its ID after
 timeout while the peer generation and route revision remain unchanged.
+A retry reports `busy` or `staleRevision` immediately. A late successful
+receipt for the original request can still update the route.
 
 `OnLiveRouterApplied` receives matched replies and local changes (no request
 ID). Match both device and generation when consuming callbacks asynchronously.
@@ -106,9 +115,11 @@ The latest acknowledged state is available in `Status.Hello`. A throttled
 [activity count](midicontrol/testdata/liveKeysActivity.json) belongs only to
 the current session and revision. `OnLiveKeysActivity` delivers each accepted
 update before the next switch, so a recorder can capture short-lived routes.
-`firstNoteSample` identifies the first
-emitted note on that route in the brain's render clock. `takeFrame`, when
-available, gives the host transport position while recording.
+`firstNoteSample` identifies the first emitted note on that route in the
+brain's render clock. While recording, hello's `takeFrame` describes the
+latest block at connection time. An acknowledgement's `takeFrame` describes
+the switch itself. A switch clears `Status.Hello.TakeFrame` so clients never
+confuse the two positions.
 
 The six [wire fixtures](midicontrol/testdata) are shared byte for byte with
 stagebox's `Tests/ProbeMidiBrainTests/testdata`. Keep both sets in sync.
@@ -124,8 +135,10 @@ No clock synchronization is needed. A missing or inconsistent stamp yields
 `ok == false`.
 
 Run `go test -count=1 -v ./midicontrol -run TestLiveRouterTiming` for median,
-p95 and worst times under a sustained stream of notes and CCs. The test uses
-a real loopback TCP WebSocket and simulates a 48 kHz peer at 64 and 128 frames
+p95 and worst times with six independent senders playing notes and CCs. For
+every eighth switch, the test holds the writer until the switch queues behind
+at least four MIDI frames. This wait counts towards the round trip. The test
+uses a real loopback TCP WebSocket and simulates a 48 kHz peer at 64 and 128 frames
 with a 500 µs receipt poll. It checks a round-trip p95 below 50 ms. Measure
 the actual iPad link separately. UI latency, preset readiness and audible
 onset remain independent of the render acknowledgement.

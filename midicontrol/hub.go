@@ -174,11 +174,15 @@ func (errNoBrain) Error() string {
 }
 
 // Send writes a MIDI command. Only new commands require an announced feature.
+// A context error leaves delivery uncertain. Send a corresponding release
+// even after a failed note-on unless ErrNoBrain, ErrQueueFull or ErrUnavailable
+// confirms rejection before admission. See SendJSON for cancellation behavior.
 func (h *Hub) Send(ctx context.Context, cmd Command) error {
 	return h.SendJSON(ctx, cmd)
 }
 
-// release reports whether dropping this command could strand a voice.
+// release reports whether dropping this command could leave a voice or
+// controller active.
 func (cmd Command) release() bool {
 	switch cmd.Type {
 	case "noteOff":
@@ -187,14 +191,23 @@ func (cmd Command) release() bool {
 		return cmd.Velocity == 0
 	case "cc":
 		return cmd.Controller == 120 || cmd.Controller == 121 || cmd.Controller == 123 ||
-			(cmd.Controller == 64 && cmd.Value < 64)
+			((cmd.Controller == 64 || cmd.Controller == 66) && cmd.Value < 64)
+	case TypePitchBend:
+		return cmd.Value == PitchBendCentre
+	case TypeChannelPressure:
+		return cmd.Value == 0
 	}
 	return false
 }
 
-// SendJSON queues one frame and waits for the write. MIDI releases wait for
-// space until ctx expires and, once accepted, survive caller cancellation.
-// Other frames fail fast on saturation and are skipped if canceled in queue.
+// SendJSON queues one frame and waits for the write. A context error after
+// admission means the outcome is unknown. A write already in progress can
+// finish after SendJSON returns, up to the independent socket deadline.
+//
+// Command releases try to enqueue even with an expired context. If full,
+// they wait for space until ctx expires. Once accepted they survive caller
+// cancellation. Other frames fail fast on saturation and are skipped if
+// canceled while still queued. A disconnect discards this peer's queue.
 func (h *Hub) SendJSON(ctx context.Context, frame any) error {
 	data, err := json.Marshal(frame)
 	if err != nil {
@@ -215,7 +228,7 @@ func (h *Hub) SendJSON(ctx context.Context, frame any) error {
 // enqueue registers the reply and submits the write on the same connection.
 // Reconnecting between these steps must never forward a stale command.
 func (h *Hub) enqueue(ctx context.Context, w write, feature string, route *pendingRoute) (*peer, error) {
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !w.release {
 		return nil, err
 	}
 	w.ctx, w.result = ctx, make(chan error, 1)
@@ -227,12 +240,18 @@ func (h *Hub) enqueue(ctx context.Context, w write, feature string, route *pendi
 	}
 	if w.release {
 		h.mu.Unlock()
+		// Give cleanup sent immediately after cancellation the first
+		// available slot. A single select could choose ctx.Done instead.
 		select {
 		case p.queue <- w:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-p.done:
-			return nil, ErrDisconnected
+		default:
+			select {
+			case p.queue <- w:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-p.done:
+				return nil, ErrDisconnected
+			}
 		}
 	} else {
 		err := h.submit(p, w, feature, route)
@@ -272,7 +291,7 @@ func (h *Hub) submit(p *peer, w write, feature string, route *pendingRoute) erro
 				!slices.Equal(prev.Targets, req.Targets) || !slices.Equal(prev.Zones, req.Zones) {
 				return fmt.Errorf("duplicate liveRouter request %q", req.RequestID)
 			}
-			route.retried = true
+			route.original = old
 		} else if len(p.pending) >= queueDepth {
 			// Evict a timed-out request before refusing a new one.
 			for id, waiting := range p.pending {
@@ -325,6 +344,10 @@ func (h *Hub) writer(p *peer) {
 			if err == nil {
 				h.lastSendAt = time.Now()
 				h.sent++
+			} else {
+				// A failed WebSocket write closes this connection. The read
+				// loop owns teardown and disconnect notifications.
+				err = fmt.Errorf("%w: %w", ErrDisconnected, err)
 			}
 			h.mu.Unlock()
 			w.result <- err

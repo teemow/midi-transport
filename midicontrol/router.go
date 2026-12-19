@@ -21,20 +21,22 @@ const (
 // Hello is the peer's first frame. In Status its route fields reflect the
 // latest successful acknowledgement, including changes made on the device.
 type Hello struct {
-	Type            string     `json:"type"`
-	ProtocolVersion int        `json:"protocolVersion"`
-	Features        []string   `json:"features"`
-	MIDIOutputs     []string   `json:"midiOutputs"`
-	MaxFrameBytes   int        `json:"maxFrameBytes"`
-	EventCount      uint64     `json:"eventCount"`
-	FirstNoteSample *int64     `json:"firstNoteSample,omitempty"`
-	TakeFrame       *int64     `json:"takeFrame,omitempty"`
-	SampleRate      float64    `json:"sampleRate"`
-	Revision        uint64     `json:"revision"`
-	SessionID       string     `json:"sessionId"`
-	InputChannel    int        `json:"inputChannel,omitempty"`
-	Target          string     `json:"target"`
-	Zones           []LiveZone `json:"zones"`
+	Type            string   `json:"type"`
+	ProtocolVersion int      `json:"protocolVersion"`
+	Features        []string `json:"features"`
+	MIDIOutputs     []string `json:"midiOutputs"`
+	MaxFrameBytes   int      `json:"maxFrameBytes"`
+	EventCount      uint64   `json:"eventCount"`
+	FirstNoteSample *int64   `json:"firstNoteSample,omitempty"`
+	// TakeFrame identifies the latest recording block at hello. Status
+	// clears it on a route change. The switch's frame is on the receipt.
+	TakeFrame    *int64     `json:"takeFrame,omitempty"`
+	SampleRate   float64    `json:"sampleRate"`
+	Revision     uint64     `json:"revision"`
+	SessionID    string     `json:"sessionId"`
+	InputChannel int        `json:"inputChannel,omitempty"`
+	Target       string     `json:"target"`
+	Zones        []LiveZone `json:"zones"`
 }
 
 // Supports reports false for legacy brains, before hello, and on an
@@ -152,9 +154,9 @@ var (
 )
 
 type pendingRoute struct {
-	request LiveRouter
-	result  chan LiveRouterApplied
-	retried bool
+	request  LiveRouter
+	result   chan LiveRouterApplied
+	original *pendingRoute // a timed-out request with the same ID and contents
 }
 
 // SetLiveRouter waits for a matching render acknowledgement. Give ctx a
@@ -190,6 +192,7 @@ func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterAppl
 			// bounded pending set so a late reply still reaches the recorder.
 			if ctx.Err() != nil && p.hello.Revision == req.ExpectedRevision {
 				pending.result = nil
+				pending.original = nil
 				pending.request.Targets = slices.Clone(req.Targets)
 				pending.request.Zones = slices.Clone(req.Zones)
 			} else {
@@ -254,12 +257,12 @@ func (p *peer) apply(ack *LiveRouterApplied, pending *pendingRoute) bool {
 		if pending == nil || pending.request.SessionID != ack.SessionID {
 			return false
 		}
-		// A duplicate can arrive before adoption (busy) or after adoption
-		// but before the receipt poll (stale). Neither rejection should
-		// consume the original render receipt.
-		if pending.retried && (ack.Error == ErrBusy || (ack.Error == ErrStaleRevision &&
-			ack.Revision == pending.request.ExpectedRevision+1 && ack.Target == pending.request.Target)) {
-			return false
+		// A retry can compete with the original render or with a local
+		// switch. Return the peer's rejection immediately, but retain the
+		// timed-out request so a late success can still reach the recorder.
+		if pending.original != nil && (ack.Error == ErrBusy || ack.Error == ErrStaleRevision) {
+			p.pending[ack.RequestID] = pending.original
+			return true
 		}
 		if ack.Error == "" && (ack.Target != pending.request.Target || ack.Revision != pending.request.ExpectedRevision+1) {
 			return false
@@ -271,7 +274,7 @@ func (p *peer) apply(ack *LiveRouterApplied, pending *pendingRoute) bool {
 		}
 		p.hello.EventCount = 0
 		p.hello.FirstNoteSample = nil
-		p.hello.TakeFrame = cloneSample(ack.TakeFrame)
+		p.hello.TakeFrame = nil
 		p.hello.Revision = ack.Revision
 		p.hello.Target = ack.Target
 		p.hello.SessionID = ack.SessionID

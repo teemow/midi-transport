@@ -104,7 +104,15 @@ func TestLiveRouter(t *testing.T) {
 		events <- ack
 	}})
 	url, _ := controlServer(t, mux)
-	c := liveBrain(t, hub, url, "")
+	c := dialBrain(t, t.Context(), url, "")
+	initial := fixture[Hello](t, "hello")
+	block := int64(4123)
+	initial.TakeFrame = &block
+	writeFrame(t, c, initial)
+	waitFor(t, "initial transport position", func() bool {
+		hello := hub.Status().Hello
+		return hello != nil && hello.TakeFrame != nil && *hello.TakeFrame == block
+	})
 	st := hub.Status()
 	if st.Hello.SampleRate != 48000 || st.Hello.MIDIOutputs[1] != "LiveKeys" {
 		t.Fatalf("hello %+v", st.Hello)
@@ -161,7 +169,7 @@ func TestLiveRouter(t *testing.T) {
 		t.Fatal("stale or absent callback")
 	}
 	hello := hub.Status().Hello
-	if hello.Revision != 1 || hello.Target != "piano" || !reflect.DeepEqual(hello.Zones, req.Zones) {
+	if hello.TakeFrame != nil || hello.Revision != 1 || hello.Target != "piano" || !reflect.DeepEqual(hello.Zones, req.Zones) {
 		t.Fatalf("route %+v", hello)
 	}
 
@@ -193,11 +201,11 @@ func TestLiveRouter(t *testing.T) {
 	waitFor(t, "MIDI activity", func() bool { return hub.Status().Hello.EventCount == 123 })
 	activityState := hub.Status().Hello
 	if activityState.FirstNoteSample == nil || *activityState.FirstNoteSample != 1800 ||
-		activityState.TakeFrame == nil || *activityState.TakeFrame != 980 {
+		activityState.TakeFrame != nil {
 		t.Fatalf("missing route timing %+v", activityState)
 	}
-	*activityState.FirstNoteSample, *activityState.TakeFrame = 0, 0
-	if *hub.Status().Hello.FirstNoteSample != 1800 || *hub.Status().Hello.TakeFrame != 980 {
+	*activityState.FirstNoteSample = 0
+	if *hub.Status().Hello.FirstNoteSample != 1800 {
 		t.Fatal("status shared the peer's timing fields")
 	}
 	select {
@@ -389,17 +397,21 @@ func TestLiveRouterRetryAndReconnect(t *testing.T) {
 		t.Fatalf("reused ID with different zones: %v", err)
 	}
 	req.Zones[0].Transpose = 0
-	retry := request(t, ctx, h, old, req)
 	ack := fixture[LiveRouterApplied](t, "liveRouterApplied")
-	ack.Error = ErrBusy
-	writeFrame(t, old, ack)
-	ack.Error = ErrStaleRevision
-	writeFrame(t, old, ack)
-	ack.Error = ""
-	writeFrame(t, old, ack)
-	if got := <-retry; got.err != nil || got.ack.Revision != 1 {
-		t.Fatalf("retry: %+v", got)
+	for _, code := range []RouterError{ErrBusy, ErrStaleRevision} {
+		retry := request(t, ctx, h, old, req)
+		rejection := ack
+		rejection.Error = code
+		writeFrame(t, old, rejection)
+		if got := <-retry; !errors.Is(got.err, code) || got.ack.Error != code {
+			t.Fatalf("retry should report %s: %+v", code, got)
+		}
+		if h.Status().Hello.Revision != 0 {
+			t.Fatal("retry rejection advanced the revision")
+		}
 	}
+	writeFrame(t, old, ack)
+	waitFor(t, "original late receipt", func() bool { return h.Status().Hello.Revision == 1 })
 
 	req.ExpectedRevision = 1
 	req.RequestID = "next"
