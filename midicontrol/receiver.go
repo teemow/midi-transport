@@ -247,6 +247,26 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		if cb.OnLiveKeysActivity != nil {
 			cb.OnLiveKeysActivity(device, gen, a)
 		}
+	case CaptureReadyType:
+		var ack CaptureReady
+		if json.Unmarshal(data, &ack) == nil {
+			h.captureReady(gen, ack)
+		}
+	case MIDICaptureType:
+		var batch MIDICapture
+		if json.Unmarshal(data, &batch) == nil {
+			h.captureBatch(gen, batch)
+		}
+	case CaptureEndType:
+		var end CaptureEnd
+		if json.Unmarshal(data, &end) == nil {
+			h.captureEnded(gen, end)
+		}
+	case FootswitchType:
+		var f Footswitch
+		if json.Unmarshal(data, &f) == nil && f.valid() {
+			h.footswitch(gen, f)
+		}
 	case SessionSwitchType:
 		h.mu.Lock()
 		current := h.peer != nil && h.generation == gen

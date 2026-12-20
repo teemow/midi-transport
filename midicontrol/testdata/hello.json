@@ -1,1 +1,1 @@
-{"eventCount":0,"features":["liveRouter","polyPressure"],"maxFrameBytes":65536,"midiOutputs":["ProbeMidiBrain","LiveKeys"],"protocolVersion":1,"revision":0,"sampleRate":48000,"sessionId":"","target":"","type":"hello","zones":[]}
+{"eventCount":0,"features":["liveRouter","polyPressure","midiCapture","playAlong"],"maxFrameBytes":65536,"midiOutputs":["ProbeMidiBrain","LiveKeys"],"playAlong":false,"protocolVersion":1,"revision":0,"sampleRate":48000,"sessionId":"","target":"","type":"hello","zones":[]}
