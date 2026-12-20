@@ -11,6 +11,12 @@
 - Each peer now has a bounded writer queue. `ErrQueueFull` rejects ordinary
   commands when full. Releases have reserved space, try a free slot even
   after cancellation and stay queued once accepted.
+- Capture the MIDI a peer received and routed during a take with
+  `Hub.StartCapture`, `Capture.End` and `Hub.Subscribe`. A `CaptureResult`
+  is complete only when sequence and counts agree; otherwise its `Reason`
+  says why. Peers forward raw `footswitch` events, and `Hub.SetPlayAlong`
+  holds back the peer's scenes. Hello gains `playAlong` and the features
+  `midiCapture` and `playAlong`.
 - A context error from `Send` or `SendJSON` leaves delivery uncertain because
   the socket write has its own deadline. Release notes even after a failed
   note-on unless `ErrNoBrain`, `ErrQueueFull` or `ErrUnavailable` confirms
