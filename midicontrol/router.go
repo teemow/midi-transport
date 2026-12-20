@@ -37,6 +37,9 @@ type Hello struct {
 	InputChannel int        `json:"inputChannel,omitempty"`
 	Target       string     `json:"target"`
 	Zones        []LiveZone `json:"zones"`
+	// PlayAlong reports whether the peer holds back its own scenes
+	// (SetPlayAlong). A peer without PlayAlongFeature reports false.
+	PlayAlong bool `json:"playAlong"`
 }
 
 // Supports reports false for legacy brains, before hello, and on an
@@ -181,7 +184,7 @@ func (h *Hub) SetLiveRouter(ctx context.Context, req LiveRouter) (LiveRouterAppl
 		return ack, err
 	}
 	pending := &pendingRoute{request: req, result: make(chan LiveRouterApplied, 1)}
-	p, err := h.enqueue(ctx, write{data: data}, LiveRouterType, pending)
+	p, err := h.enqueue(ctx, write{data: data, generation: req.Generation}, LiveRouterType, pending)
 	if p == nil {
 		return ack, err
 	}

@@ -70,6 +70,11 @@ type Hub struct {
 	generation uint64
 	lastSendAt time.Time
 	sent       int64
+	// subs receive capture and footswitch events (Subscribe).
+	subs map[*Subscription]struct{}
+	// stale counts capture and footswitch frames refused for an old
+	// generation, another take or a duplicate event ID.
+	stale int64
 }
 
 type peer struct {
@@ -80,6 +85,8 @@ type peer struct {
 	pending     map[string]*pendingRoute
 	queue       chan write
 	done        chan struct{}
+	capture     *Capture // the take being captured, if any
+	footswitch  uint64   // the last footswitch event ID accepted
 }
 
 type write struct {
@@ -87,6 +94,9 @@ type write struct {
 	data    []byte
 	result  chan error
 	release bool
+	// generation, when set, binds the write to that connection: a
+	// reconnect in between refuses it instead of sending it to the new peer.
+	generation uint64
 }
 
 const (
@@ -117,6 +127,7 @@ func (h *Hub) Connect(remote string, conn *websocket.Conn) uint64 {
 			return gen
 		}
 		close(old.done)
+		h.endCapture(old, CaptureReplaced)
 	}
 	p := &peer{
 		conn: conn, remote: remote, connectedAt: time.Now(),
@@ -144,6 +155,7 @@ func (h *Hub) Disconnect(conn *websocket.Conn) bool {
 		return false
 	}
 	close(h.peer.done)
+	h.endCapture(h.peer, CaptureDisconnected)
 	h.peer = nil
 	return true
 }
@@ -272,6 +284,9 @@ func (h *Hub) enqueue(ctx context.Context, w write, feature string, route *pendi
 
 // submit runs under h.mu. The writer never waits for space here.
 func (h *Hub) submit(p *peer, w write, feature string, route *pendingRoute) error {
+	if w.generation != 0 && w.generation != h.generation {
+		return ErrDisconnected
+	}
 	if feature != "" && !p.hello.Supports(feature) {
 		return fmt.Errorf("%w: %s (%w)", ErrUnavailable, feature, ErrUnsupportedFeature)
 	}
@@ -280,9 +295,6 @@ func (h *Hub) submit(p *peer, w write, feature string, route *pendingRoute) erro
 			return fmt.Errorf("liveRouter frame of %d bytes exceeds peer's limit of %d", len(w.data), p.hello.MaxFrameBytes)
 		}
 		req := route.request
-		if req.Generation != 0 && req.Generation != h.generation {
-			return ErrDisconnected
-		}
 		if old := p.pending[req.RequestID]; old != nil {
 			// Late replies can satisfy the retry only when every field matches.
 			prev := old.request
@@ -364,15 +376,23 @@ type Status struct {
 	ConnectedForMS int64  `json:"connected_for_ms,omitempty"`
 	LastSendAgeMS  int64  `json:"last_send_age_ms,omitempty"`
 	Sent           int64  `json:"sent"`
+	// Capture is the take being captured ("" when none).
+	Capture string `json:"capture,omitempty"`
+	// Stale counts capture and footswitch frames refused for an old
+	// generation, another take or a repeated event ID.
+	Stale int64 `json:"stale,omitempty"`
 }
 
 // Status returns a snapshot of the channel state for reporting.
 func (h *Hub) Status() Status {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := Status{Generation: h.generation, Sent: h.sent}
+	st := Status{Generation: h.generation, Sent: h.sent, Stale: h.stale}
 	now := time.Now()
 	if p := h.peer; p != nil {
+		if p.capture != nil {
+			st.Capture = p.capture.start.TakeID
+		}
 		st.Connected = true
 		st.Remote = p.remote
 		st.ConnectedForMS = now.Sub(p.connectedAt).Milliseconds()

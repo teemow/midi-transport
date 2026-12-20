@@ -121,7 +121,7 @@ latest block at connection time. An acknowledgement's `takeFrame` describes
 the switch itself. A switch clears `Status.Hello.TakeFrame` so clients never
 confuse the two positions.
 
-The six [wire fixtures](midicontrol/testdata) are shared byte for byte with
+The [wire fixtures](midicontrol/testdata) are shared byte for byte with
 stagebox's `Tests/ProbeMidiBrainTests/testdata`. Keep both sets in sync.
 Tests use compact sorted JSON with a final newline.
 
@@ -142,6 +142,47 @@ uses a real loopback TCP WebSocket and simulates a 48 kHz peer at 64 and 128 fra
 with a 500 µs receipt poll. It checks a round-trip p95 below 50 ms. Measure
 the actual iPad link separately. UI latency, preset readiness and audible
 onset remain independent of the render acknowledgement.
+
+## MIDI capture and the footswitch
+
+A peer that announces `midiCapture` captures the MIDI it received and routed
+while the server records audio. Subscribe first (`Hub.Subscribe`), then call
+`Hub.StartCapture` with the take, the session and the route revision in force.
+The hub sends [captureStart](midicontrol/testdata/captureStart.json) with the
+connection generation, the peer's sample rate and the frame limit for the
+peer's batches (the smaller of hello's `maxFrameBytes` and the hub's read
+limit). The peer answers [captureReady](midicontrol/testdata/captureReady.json)
+from its render thread, or [refuses](midicontrol/testdata/captureRefused.json)
+with a `RouterError` code. One take runs per connection.
+
+[midiCapture](midicontrol/testdata/midiCapture.json) batches are numbered from
+one. Each entry is an `event` (an input's bytes and channel, what the route
+emitted for it with target and channel, the route revision, one ID), a
+`context` (beat, transport sample, tempo, meter, cycle, moving and recording
+for a block with events) or a `transportEdge`, in render order, each with its
+render sample. Batches reach subscribers in sequence: duplicates are dropped,
+a batch ahead of a gap waits up to 64 batches, then the gap is given up.
+
+`Capture.End` sends [captureEnd](midicontrol/testdata/captureStop.json) with a
+drain time; the peer keeps note-offs and pedal-ups that long, then sends its
+last batches and [its account](midicontrol/testdata/captureEnd.json). The
+`CaptureResult` is complete only when the server ended the take, every batch
+up to `lastSeq` arrived, the event counts agree and the peer dropped nothing.
+Otherwise `Reason` names the cause: `gap` (with `Missing`), `countDiffers`,
+`peerDrops`, `peerEnded` (the peer ended it, say on deallocation), `timeout`,
+`disconnected`, `replaced` or `refused`. Keep the audio in every case.
+
+Frames for an old generation, another take or a finished one are refused and
+counted in `Status.Stale` (and `Rejected` for the current take).
+Subscriptions are bounded and never hold the hub back: an event that does not
+fit is dropped for that subscriber and counted in `Subscription.Dropped`.
+
+The peer forwards each ThreeFoot switch as a raw
+[footswitch](midicontrol/testdata/footswitch.json) event, with or without
+live routing. The server maps it to an action. Repeated event IDs are dropped.
+`Hub.SetPlayAlong` sends [playAlong](midicontrol/testdata/playAlong.json) to a
+peer that announces `playAlong`: while one is loaded the peer plays none of its
+own scenes. Hello reports the peer's state, so send it again after each hello.
 
 ## License
 
