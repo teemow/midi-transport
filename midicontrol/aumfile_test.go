@@ -90,12 +90,15 @@ func TestWriteAUMFile(t *testing.T) {
 }
 
 func TestWriteAUMFileUnanswered(t *testing.T) {
-	hub, _, _ := fileBrain(t)
+	hub, c, _ := fileBrain(t)
+	defer func() { _ = c.CloseNow() }() // keeps the peer until the end
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 	if err := hub.WriteAUMFile(ctx, AUMFile{Path: "Songs/A.aumproj", SHA256: "a"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("no answer: %v", err)
 	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
 	if n := len(hub.peer.files); n != 0 {
 		t.Errorf("%d requests still wait", n)
 	}
