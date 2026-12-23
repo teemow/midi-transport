@@ -17,6 +17,9 @@
   says why. Peers forward raw `footswitch` events, and `Hub.SetPlayAlong`
   holds back the peer's scenes. Hello gains `playAlong` and the features
   `midiCapture` and `playAlong`.
+- `Hub.WriteAUMFile` has a peer with the feature `aumFile` put a preset or a
+  project into AUM's folder, and waits until it is in place. A refusal is an
+  `AUMFileError`.
 - A context error from `Send` or `SendJSON` leaves delivery uncertain because
   the socket write has its own deadline. Release notes even after a failed
   note-on unless `ErrNoBrain`, `ErrQueueFull` or `ErrUnavailable` confirms
