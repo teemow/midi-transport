@@ -247,6 +247,11 @@ func (h *Hub) receive(device string, gen uint64, first bool, data []byte, cb Dev
 		if cb.OnLiveKeysActivity != nil {
 			cb.OnLiveKeysActivity(device, gen, a)
 		}
+	case AUMFileWrittenType:
+		var got AUMFileWritten
+		if json.Unmarshal(data, &got) == nil {
+			h.fileWritten(gen, got)
+		}
 	case CaptureReadyType:
 		var ack CaptureReady
 		if json.Unmarshal(data, &ack) == nil {

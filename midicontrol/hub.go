@@ -83,6 +83,7 @@ type peer struct {
 	connectedAt time.Time
 	hello       *Hello
 	pending     map[string]*pendingRoute
+	files       map[string]chan AUMFileWritten // WriteAUMFile's requests
 	queue       chan write
 	done        chan struct{}
 	capture     *Capture // the take being captured, if any
@@ -131,8 +132,8 @@ func (h *Hub) Connect(remote string, conn *websocket.Conn) uint64 {
 	}
 	p := &peer{
 		conn: conn, remote: remote, connectedAt: time.Now(),
-		pending: make(map[string]*pendingRoute),
-		queue:   make(chan write, queueDepth+releaseReserve), done: make(chan struct{}),
+		pending: make(map[string]*pendingRoute), files: make(map[string]chan AUMFileWritten),
+		queue: make(chan write, queueDepth+releaseReserve), done: make(chan struct{}),
 	}
 	h.generation++
 	gen := h.generation
