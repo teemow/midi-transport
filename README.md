@@ -124,14 +124,16 @@ confuse the two positions.
 ## Files into AUM's folder
 
 `Hub.WriteAUMFile` has a peer with the feature `aumFile` put a file into AUM's
-folder and waits until it is in place. A
-[preset](midicontrol/testdata/aumFilePreset.json) carries its bytes. A
-[project](midicontrol/testdata/aumFileProject.json) carries none, because the
-peer fetches it from the server by its path: give the deadline time for that.
-`Replaces` names the project known to be there. When another one is there, the
-peer writes nothing and [answers](midicontrol/testdata/aumFileChanged.json)
-`changed` with the hash it found. A refusal is an `*AUMFileError`. After a
-timeout or `ErrDisconnected` the file may be there or not, so send it again.
+folder and waits until it is in place. The frame of a
+[preset](midicontrol/testdata/aumFilePreset.json) or a
+[project](midicontrol/testdata/aumFileProject.json) carries no bytes, because
+the peer fetches the file from the server by its path: give the deadline time
+for that. A peer without the feature `aumFileFetch` fetches projects only, and
+takes a preset's bytes from `Data`. `Replaces` names the project known to be
+there. When another one is there, the peer writes nothing and
+[answers](midicontrol/testdata/aumFileChanged.json) `changed` with the hash it
+found. A refusal is an `*AUMFileError`. After a timeout or `ErrDisconnected`
+the file may be there or not, so send it again.
 
 The [wire fixtures](midicontrol/testdata) are shared byte for byte with
 stagebox's `Tests/ProbeMidiBrainTests/testdata`. Keep both sets in sync.

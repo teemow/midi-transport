@@ -14,8 +14,8 @@ const (
 	AUMFileWrittenType = "aumFileWritten"
 )
 
-// AUMFile is a file for AUM's folder: a preset with its bytes, or a project,
-// which the peer fetches from the server by its path.
+// AUMFile is a file for AUM's folder, a preset or a project, which the peer
+// fetches from the server by its path.
 type AUMFile struct {
 	Type      string `json:"type"`
 	RequestID string `json:"requestId"`
@@ -23,7 +23,8 @@ type AUMFile struct {
 	Path string `json:"path"`
 	// SHA256 is the file's, in lowercase hex.
 	SHA256 string `json:"sha256"`
-	// Data are a preset's bytes. A project has none.
+	// Data are a preset's bytes, for a peer without the feature aumFileFetch
+	// alone: any other fetches the preset too. A project has none.
 	Data []byte `json:"data,omitempty"`
 	// Replaces is the SHA-256 of the project known to be there, empty for
 	// none. The peer leaves any other file alone (AUMFileChanged).
