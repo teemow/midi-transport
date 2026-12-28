@@ -34,7 +34,8 @@ import (
 // and emits the corresponding MIDI 1.0 bytes from its realtime render block.
 //
 // Type is one of: "noteOn", "noteOff", "cc", "pc", "pitchBend",
-// "channelPressure", "polyPressure", "transport". Channel is 1-16 (ignored for transport).
+// "channelPressure", "polyPressure", "transport", "locate". Channel is 1-16
+// (ignored for transport and locate).
 // The remaining fields are interpreted per Type. A brain that does not know a
 // type drops the frame, so a newer type reaches an older brain harmlessly.
 type Command struct {
@@ -60,6 +61,10 @@ type Command struct {
 
 	// transport: "start" | "stop" | "continue"
 	Action string `json:"action,omitempty"`
+
+	// locate: the time from the start of the timeline (see Locate). A pointer,
+	// so that 0, the top, stays on the wire and other commands don't carry it.
+	Seconds *float64 `json:"seconds,omitempty"`
 }
 
 // Hub owns one peer per device. Its mutex protects the current generation,
@@ -231,7 +236,7 @@ func (h *Hub) SendJSON(ctx context.Context, frame any) error {
 	if ptr, ok := frame.(*Command); ok && ptr != nil {
 		cmd = *ptr
 	}
-	if cmd.Type == TypePolyPressure {
+	if cmd.Type == TypePolyPressure || cmd.Type == TypeLocate {
 		feature = cmd.Type
 	}
 	_, err = h.enqueue(ctx, write{data: data, release: cmd.release()}, feature, nil)
