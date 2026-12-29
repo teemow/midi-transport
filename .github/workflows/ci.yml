@@ -5,12 +5,12 @@ on:
     branches: [main]
 jobs:
   ci:
-    uses: teemow/github-workflows/.github/workflows/ci-go.yml@e55148b3cbc2c90140848b2ffa64892416720aec # main
+    uses: teemow/github-workflows/.github/workflows/ci-go.yml@c1d4f8cd1c8cb0b705ed31a42e261c7c4113246f # main
     with:
       runs-on: ubuntu-latest
       apt-packages: libasound2-dev
   gitleaks:
-    uses: teemow/github-workflows/.github/workflows/gitleaks.yml@e55148b3cbc2c90140848b2ffa64892416720aec # main
+    uses: teemow/github-workflows/.github/workflows/gitleaks.yml@c1d4f8cd1c8cb0b705ed31a42e261c7c4113246f # main
     with:
       runs-on: ubuntu-latest
     permissions:
