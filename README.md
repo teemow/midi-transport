@@ -72,7 +72,8 @@ The peer sends [hello](midicontrol/testdata/hello.json) first. Check
 `hub.Status().Hello.Supports(midicontrol.LiveRouterType)` before offering
 switches. A legacy peer can still receive MIDI commands and report
 `sessionSwitch`. The hub returns `ErrUnavailable` for unannounced features,
-including [poly pressure](midicontrol/testdata/polyPressure.json).
+including [poly pressure](midicontrol/testdata/polyPressure.json) and
+`midicontrol.Locate`, which puts the host's transport at a time.
 The `auv3midi` adapter skips unsupported poly pressure on legacy peers.
 An invalid first hello is logged. Its connection remains available for legacy
 MIDI. The peer's `maxFrameBytes` applies to route requests.

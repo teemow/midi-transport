@@ -94,7 +94,17 @@ const (
 	TypeChannelPressure = "channelPressure"
 	// TypePolyPressure applies Value (0..127) to Note on Channel.
 	TypePolyPressure = "polyPressure"
+	// TypeLocate puts the host's transport at Seconds. Also the feature of a
+	// peer that can.
+	TypeLocate = "locate"
 )
+
+// Locate is the command that puts the host's transport at seconds from the
+// start of its timeline. The brain sends it as MIDI Machine Control and rounds
+// down, to 1/3000 s. It drops a locate without a time.
+func Locate(seconds float64) Command {
+	return Command{Type: TypeLocate, Seconds: &seconds}
+}
 
 // PitchBendCentre is a pitch bend at rest, and PitchBendMax its highest
 // value.
