@@ -45,3 +45,8 @@ Drain each listener promptly. If a sole listener's buffer fills, starting
 a query or a second listener can drop the event waiting for delivery. While
 the reader is shared, a full listener can miss events so the others can
 keep receiving them.
+
+### AUv3 dumps
+
+- `auv3.Handler` takes a plugin dump of up to 32 MiB, up from 8 MiB. A synth
+  that publishes the parameters of all 16 parts sends more than 8 MiB.

@@ -28,8 +28,9 @@ var resp = lanhttp.Responder{Prefix: "auv3-probe receiver"}
 
 // maxBodyBytes bounds a single request body. The receiver binds the LAN, so an
 // unbounded JSON body would let any host on the network drive the server out of
-// memory. A few MiB is generous for a parameter-tree dump or a probe-run report.
-const maxBodyBytes = 8 << 20 // 8 MiB
+// memory. Most dumps are well under 1 MiB, but a multitimbral synth that publishes
+// every parameter of its 16 parts sends more than 8 MiB.
+const maxBodyBytes = 32 << 20 // 32 MiB
 
 // Result summarizes a successfully staged dump (also returned to the iPad as
 // JSON so the app can confirm the round-trip).
