@@ -300,3 +300,33 @@ func TestHandlerStagesUnitsSharingASubtypeSeparately(t *testing.T) {
 		}
 	}
 }
+
+// A multitimbral synth that publishes the parameters of all its parts sends a
+// dump of more than 8 MiB; the bound on a body still holds above it.
+func TestHandlerBoundsTheDumpsSize(t *testing.T) {
+	dir := t.TempDir()
+	ts := httptest.NewServer(Handler(dir, nil))
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name   string
+		bytes  int
+		status int
+	}{
+		{"a large synth's dump is staged", 12 << 20, http.StatusOK},
+		{"a dump over the bound is refused", maxBodyBytes + 1, http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := strings.Repeat("x", tc.bytes)
+			body := `{"component": {"type": "aumu", "subtype": "bigs", "manufacturer": "demo"}, "name": "` + name + `", "parameters": []}`
+			resp, err := http.Post(ts.URL+"/auv3-probe", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("POST: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+			}
+		})
+	}
+}
